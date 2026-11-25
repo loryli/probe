@@ -1,6 +1,22 @@
 export type SessionStatus = 'active' | 'paused' | 'completed'
 export type TurnRole = 'interviewer' | 'candidate'
 export type InterviewStage = 'self_introduction' | 'project_introduction' | 'technical'
+export type ProbeDepth = 'foundation' | 'practice' | 'tradeoff' | 'operations'
+
+export interface ProbePoint {
+  id: string
+  description: string
+  required: boolean
+  aspect?: string
+  expected_evidence?: string
+  depth?: ProbeDepth | null
+}
+
+export interface ProbeAssessment {
+  point_id: string
+  status: 'covered' | 'partial' | 'uncertain'
+  evidence: Array<{ turn_id: string; quote: string }>
+}
 
 export interface TurnDecision {
   objective_status: 'covered' | 'partial' | 'insufficient'
@@ -8,6 +24,8 @@ export interface TurnDecision {
   observation: string
   reason: string
   followups_used: number
+  point_assessments?: ProbeAssessment[]
+  coverage_note?: string
 }
 
 export interface InterviewTurn {
@@ -37,6 +55,9 @@ export interface ObjectiveState {
   max_followups: number
   time_budget_sec: number
   elapsed_sec: number
+  probe_points?: ProbePoint[]
+  switch_condition?: string
+  point_assessments?: ProbeAssessment[]
 }
 
 export interface InterviewSession {

@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import VoiceAnswer from '../components/VoiceAnswer.vue'
+import ObjectiveProbePoints from '../components/ObjectiveProbePoints.vue'
 import { useInterview } from '../composables/useInterview'
 import { useQuestionPlayback } from '../composables/useQuestionPlayback'
 import type { InterviewTurn } from '../types'
 
 const interview = useInterview()
+const questionBankPlan = computed(() => interview.availablePlans.value
+  .find((plan) => plan.id === interview.selectedPlan.value)?.practice_mode === 'question_bank')
 const historyOpen = ref(true)
 const reviewOpen = ref(false)
 const recordDialog = ref(false)
@@ -87,7 +90,7 @@ function objectiveFor(turn: InterviewTurn) {
   return interview.session.value?.objectives.find((objective) => objective.id === turn.objective_id)
 }
 function statusText(status: string) {
-  return ({ covered: '已覆盖', skipped: '已略过', active: '进行中', pending: '待进入' } as Record<string, string>)[status] ?? status
+  return ({ covered: '已推进', skipped: '已略过', active: '进行中', pending: '待进入' } as Record<string, string>)[status] ?? status
 }
 function accuracyText(label?: string) {
   return ({ accurate: '基本准确', plausible_incomplete: '方向合理但不完整', incorrect: '存在技术问题', uncertain: '暂无法判断' } as Record<string, string>)[label ?? ''] ?? '分析完成'
@@ -107,6 +110,10 @@ function formatDate(value: string) {
 }
 function scrollTranscript() {
   requestAnimationFrame(() => transcript.value?.scrollTo({ top: transcript.value.scrollHeight, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }))
+}
+function locateEvidence(turnId: string) {
+  const turn = interview.session.value?.turns.find((item) => item.id === turnId)
+  if (turn) scrollToTurn(turn.sequence)
 }
 function scrollToTurn(sequence: number) {
   const node = document.getElementById(`turn-${sequence}`)
@@ -182,7 +189,7 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
           <div class="start-art" aria-hidden="true"><span class="art-orbit orbit-one"></span><span class="art-orbit orbit-two"></span><span class="art-core">练</span><span class="art-spark">✳</span></div>
           <p class="eyebrow">A SPACE TO THINK</p>
           <h2>把思路<br />说完整。</h2>
-          <p class="start-copy">根据你的回答动态推进练习。</p>
+          <p class="start-copy">{{ questionBankPlan ? '练习所选题库原题，可开启独立 AI 分析。' : '根据你的回答动态推进练习。' }}</p>
 
           <div v-if="interview.availablePlans.value.length" class="start-form">
             <label class="field-label" for="plan-choice">本次训练计划</label>
@@ -192,11 +199,11 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
               </option>
             </select>
             <div class="mode-choice" role="group" aria-label="面试模式">
-              <button type="button" :class="{ chosen: interview.mode.value === 'model' }" @click="interview.mode.value = 'model'">模型面试</button>
-              <button type="button" :class="{ chosen: interview.mode.value === 'rule' }" @click="interview.mode.value = 'rule'">规则练习</button>
+              <button type="button" :class="{ chosen: interview.mode.value === 'model' }" @click="interview.mode.value = 'model'">{{ questionBankPlan ? '开启 AI 分析' : '模型面试' }}</button>
+              <button type="button" :class="{ chosen: interview.mode.value === 'rule' }" @click="interview.mode.value = 'rule'">{{ questionBankPlan ? '仅练原题' : '规则练习' }}</button>
             </div>
             <button class="button button-primary button-wide" type="button" :disabled="interview.pageBusy.value" @click="interview.start()">
-              <span>{{ interview.pageBusy.value ? '正在准备开场…' : '开始一场练习' }}</span><span aria-hidden="true">↗</span>
+              <span>{{ interview.pageBusy.value ? (questionBankPlan ? '正在准备原题…' : '正在准备开场…') : '开始一场练习' }}</span><span aria-hidden="true">↗</span>
             </button>
           </div>
           <div v-else-if="interview.pageBusy.value" class="empty-inline"><span class="spinner"></span>正在读取可用计划</div>
@@ -207,14 +214,14 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
           <div class="session-kicker"><span class="live-pill" :class="`status-${interview.session.value.status}`"><i></i>{{ interview.session.value.status === 'active' ? '进行中' : interview.session.value.status === 'paused' ? '已暂停' : '已结束' }}</span>
             <span class="mode-label">{{ interview.session.value.mode === 'model' ? '模型模式' : '规则模式' }}</span></div>
           <div class="direction-title">{{ interview.session.value.direction }}</div>
-          <div class="timer-row"><div><span class="eyebrow">参考时长</span><strong>{{ remainingLabel }}</strong></div><div class="progress-copy">{{ completedObjectives }} / {{ interview.session.value.objectives.length }}<small>目标完成</small></div></div>
+          <div class="timer-row"><div><span class="eyebrow">参考时长</span><strong>{{ remainingLabel }}</strong></div><div class="progress-copy">{{ completedObjectives }} / {{ interview.session.value.objectives.length }}<small>目标已推进</small></div></div>
           <div class="progress-track" role="progressbar" :aria-valuenow="objectivePercent" aria-valuemin="0" aria-valuemax="100"><span :style="{ width: `${objectivePercent}%` }"></span></div>
 
           <div class="objective-head"><span class="eyebrow">本场考察路径</span><span>{{ interview.session.value.objectives.length }} 个目标</span></div>
           <ol class="objective-list">
             <li v-for="(objective, index) in interview.session.value.objectives" :key="objective.id" :class="[`objective-${objective.status}`, { 'objective-current': objective.id === interview.currentQuestion.value?.objective_id }]">
               <span class="objective-index">{{ objective.status === 'covered' ? '✓' : String(index + 1).padStart(2, '0') }}</span>
-              <span class="objective-copy"><strong>{{ objective.topic }}</strong><small>{{ objective.source === 'project' ? '项目经历' : '题库问题' }} · {{ statusText(objective.status) }}</small><small v-if="objective.id === currentObjective?.id">{{ objectiveBudgetLabel }}</small></span>
+              <div class="objective-copy"><strong>{{ objective.topic }}</strong><small>{{ objective.source === 'project' ? '项目经历' : '题库问题' }} · {{ statusText(objective.status) }}</small><small v-if="objective.id === currentObjective?.id">{{ objectiveBudgetLabel }}</small></div>
               <span v-if="objective.id === interview.currentQuestion.value?.objective_id" class="objective-marker" aria-label="当前目标"></span>
             </li>
           </ol>
@@ -248,7 +255,7 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
           <div class="session-status" :class="`phase-${interview.phase.value}`" role="status" aria-live="polite">
             <span class="status-symbol" aria-hidden="true"><i v-if="['streaming','saving','recovering','loading'].includes(interview.phase.value)" class="spinner"></i><i v-else></i></span>
             <span v-if="interview.phase.value === 'saving'">正在提交回答…</span>
-            <span v-else-if="interview.phase.value === 'streaming'">{{ interview.session.value.practice_mode === 'question_bank' ? '回答已保存 · 正在反馈，下一题将从题库原题选择' : interview.liveText.value ? '面试官正在回应' : '回答已保存 · 正在生成下一步' }}</span>
+            <span v-else-if="interview.phase.value === 'streaming'">{{ interview.session.value.practice_mode === 'question_bank' ? '回答已保存 · 正在推进题库进度' : interview.liveText.value ? '面试官正在回应' : '回答已保存 · 正在生成下一步' }}</span>
             <span v-else-if="interview.phase.value === 'recovering'">正在重新核对本场状态…</span>
             <span v-else-if="interview.session.value.status === 'paused'">本场已暂停，当前记录已保存</span>
             <span v-else-if="interview.session.value.status === 'completed'">本场已结束 · {{ interview.session.value.completion_reason || '问答记录已保存' }}</span>
@@ -260,6 +267,13 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
           </div>
           <div v-if="interview.analysisError.value" class="analysis-page-error" role="status">逐轮分析：{{ interview.analysisError.value }} <button type="button" @click="interview.loadAnalyses(interview.session.value.id)">重新读取</button></div>
 
+          <details v-if="interview.session.value.objectives.some((item) => item.probe_points?.length)" :key="interview.session.value.id" class="session-evidence">
+            <summary>考察目标与本场证据</summary>
+            <section v-for="objective in interview.session.value.objectives.filter((item) => item.probe_points?.length)" :key="objective.id">
+              <h4>{{ objective.topic }} · {{ statusText(objective.status) }}</h4>
+              <ObjectiveProbePoints :points="objective.probe_points ?? []" :switch-condition="objective.switch_condition" :assessments="objective.point_assessments ?? []" @locate="locateEvidence" />
+            </section>
+          </details>
           <div ref="transcript" class="conversation-scroll">
             <article v-for="turn in interview.session.value.turns" :id="`turn-${turn.sequence}`" :key="turn.id" tabindex="-1" class="turn-row" :class="`turn-${turn.role}`">
               <div v-if="turn.role === 'interviewer'" class="turn-avatar interviewer-avatar">面</div>
@@ -268,6 +282,7 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
                 <p class="turn-text">{{ turn.text }}</p>
                 <div v-if="turn.stage === 'self_introduction' || turn.stage === 'project_introduction'" class="turn-source">{{ turn.stage === 'self_introduction' ? '开场 · 自我介绍' : '开场 · 项目介绍' }}</div><div v-else-if="turn.role === 'interviewer' && objectiveFor(turn)" class="turn-source">{{ objectiveFor(turn)?.source === 'project' ? '项目事实' : '个人题库' }} <span>·</span> {{ objectiveFor(turn)?.topic }}</div>
                 <div v-if="turn.role === 'candidate' && turn.decision?.observation" class="turn-observation">本轮观察：{{ turn.decision.observation }}</div>
+                <div v-if="turn.decision?.coverage_note" class="turn-observation">{{ turn.decision.coverage_note }}</div>
                 <div v-if="turn.role === 'candidate' && interview.analysisFor(turn.id)" class="turn-analysis">
                   <div v-if="['pending', 'running'].includes(interview.analysisFor(turn.id)?.status ?? '') && !interview.analysisFor(turn.id)?.retryable" class="analysis-running"><span class="spinner"></span><span>逐轮分析进行中，不影响下一题</span></div>
                   <div v-else-if="interview.analysisFor(turn.id)?.status === 'failed' || interview.analysisFor(turn.id)?.retryable" class="analysis-failed"><span>{{ interview.analysisFor(turn.id)?.error_message || '逐轮分析未完成' }}</span><button v-if="interview.analysisFor(turn.id)?.retryable" type="button" :disabled="interview.analysisBusyIds.value.includes(interview.analysisFor(turn.id)?.id ?? '')" @click="retryTurnAnalysis(turn.id)">{{ interview.analysisBusyIds.value.includes(interview.analysisFor(turn.id)?.id ?? '') ? '正在重试…' : '重试分析' }}</button></div>
@@ -299,7 +314,7 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
             <article v-if="interview.liveText.value" class="turn-row turn-interviewer turn-live">
               <div class="turn-avatar interviewer-avatar">面</div><div class="turn-content"><div class="turn-meta"><span>面试官</span><span class="live-label">正在生成</span></div><p class="turn-text">{{ interview.liveText.value }}<span class="typing-caret"></span></p></div>
             </article>
-            <div v-else-if="interview.phase.value === 'streaming'" class="thinking-row"><span class="thinking-mark"><i></i><i></i><i></i></span><span>{{ interview.session.value.practice_mode === 'question_bank' ? '正在整理本轮反馈，题库原题会按当前目标继续推进' : '结合你的回答，组织下一步问题' }}</span></div>
+            <div v-else-if="interview.phase.value === 'streaming'" class="thinking-row"><span class="thinking-mark"><i></i><i></i><i></i></span><span>{{ interview.session.value.practice_mode === 'question_bank' ? '正在读取冻结原题，不等待 AI 分析' : '结合你的回答，组织下一步问题' }}</span></div>
             <div v-if="!interview.session.value.turns.length && interview.phase.value === 'loading'" class="thinking-row"><span class="spinner"></span><span>正在准备这场练习…</span></div>
           </div>
 
@@ -329,8 +344,8 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
           <div v-else-if="interview.session.value.status === 'completed'" class="report-area">
             <div v-if="interview.reportBusy.value" class="report-loading"><span class="spinner"></span>正在整理本场复盘，问答记录已安全保存。</div>
             <template v-else-if="interview.report.value?.report">
-              <button class="report-toggle" type="button" :aria-expanded="reviewOpen" @click="reviewOpen = !reviewOpen"><span><b>本场复盘</b><small>{{ interview.report.value.source === 'model' ? '模型分析' : '规则统计' }}</small></span><span>{{ interview.report.value.report.overall === 'solid' ? '进展稳固' : interview.report.value.report.overall === 'weak' ? '需要加强' : '部分达成' }}</span><i>{{ reviewOpen ? '−' : '+' }}</i></button>
-              <div v-if="reviewOpen" class="report-content"><p>{{ interview.report.value.report.summary }}</p><div v-for="evaluation in interview.report.value.report.evaluations" :key="evaluation.objective_id" class="evaluation"><div class="evaluation-heading"><strong>{{ interview.session.value.objectives.find((item) => item.id === evaluation.objective_id)?.topic || evaluation.objective_id }}</strong><span>{{ evaluation.status === 'covered' ? '已覆盖' : evaluation.status === 'partial' ? '部分覆盖' : '未覆盖' }}</span></div><p>{{ evaluation.comment }}</p><div v-if="evaluation.turn_sequences.length" class="evidence-links">依据 <button v-for="sequence in evaluation.turn_sequences" :key="sequence" type="button" @click="scrollToTurn(sequence)">回答 {{ sequence }}</button></div></div><div v-if="interview.report.value.report.risks.length" class="suggestions"><strong>复盘限制</strong><ul><li v-for="risk in interview.report.value.report.risks" :key="risk">{{ risk }}</li></ul></div><div v-if="interview.report.value.report.suggestions.length" class="suggestions"><strong>下一步练习</strong><ul><li v-for="item in interview.report.value.report.suggestions" :key="item">{{ item }}</li></ul></div></div>
+              <button class="report-toggle" type="button" :aria-expanded="reviewOpen" @click="reviewOpen = !reviewOpen"><span><b>本场复盘</b><small>{{ interview.report.value.source === 'model' ? '模型分析' : '规则统计' }}</small></span><span>{{ interview.report.value.source === 'rule' ? '参与统计 · 未评估能力' : interview.report.value.report.overall === 'solid' ? '进展稳固' : interview.report.value.report.overall === 'weak' ? '需要加强' : '部分达成' }}</span><i>{{ reviewOpen ? '−' : '+' }}</i></button>
+              <div v-if="reviewOpen" class="report-content"><p>{{ interview.report.value.report.summary }}</p><div v-for="evaluation in interview.report.value.report.evaluations" :key="evaluation.objective_id" class="evaluation"><div class="evaluation-heading"><strong>{{ interview.session.value.objectives.find((item) => item.id === evaluation.objective_id)?.topic || evaluation.objective_id }}</strong><span>{{ interview.report.value.source === 'rule' ? (evaluation.turn_sequences.length ? '已作答 · 未评估' : '未作答') : evaluation.status === 'covered' ? '已覆盖' : evaluation.status === 'partial' ? '部分覆盖' : '未覆盖' }}</span></div><p>{{ evaluation.comment }}</p><div v-if="evaluation.turn_sequences.length" class="evidence-links">依据 <button v-for="sequence in evaluation.turn_sequences" :key="sequence" type="button" @click="scrollToTurn(sequence)">回答 {{ sequence }}</button></div></div><div v-if="interview.report.value.report.risks.length" class="suggestions"><strong>复盘限制</strong><ul><li v-for="risk in interview.report.value.report.risks" :key="risk">{{ risk }}</li></ul></div><div v-if="interview.report.value.report.suggestions.length" class="suggestions"><strong>下一步练习</strong><ul><li v-for="item in interview.report.value.report.suggestions" :key="item">{{ item }}</li></ul></div></div>
             </template>
             <div v-else class="report-prompt"><div><strong>{{ interview.report.value?.status === 'failed' ? '复盘生成失败' : '整场复盘' }}</strong><p>{{ interview.report.value?.error_message || '面试已结束。生成复盘查看目标覆盖、回答依据和下一步练习建议。' }}</p></div><button class="button button-primary" type="button" :disabled="interview.reportBusy.value" @click="interview.generateReport()">生成复盘 <span aria-hidden="true">↗</span></button></div>
           </div>
@@ -373,3 +388,11 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
     </div>
   </dialog>
 </template>
+
+<style scoped>
+.session-evidence { margin: 0 0 14px; padding: 10px 0; border-block: 1px solid var(--line); color: var(--ink-secondary); font-size: 13px; overflow-wrap: anywhere; }
+.session-evidence > summary { cursor: pointer; font-weight: 600; }
+.session-evidence > summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 3px; }
+.session-evidence section { margin: 14px 0; }
+.session-evidence h4 { margin: 0; font-size: 13px; line-height: 1.7; }
+</style>

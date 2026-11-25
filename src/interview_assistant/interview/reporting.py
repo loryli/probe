@@ -138,11 +138,13 @@ class ReportService:
             progress = SessionProgress.model_validate(row.progress_json)
             turns = await self.owner.turns(session_id)
             elapsed_sec = self.owner.elapsed(row, progress)
-            rounds = self._report_rounds(turns)
+            rounds = self._report_rounds(turns, include_decisions=runtime.resume_id is not None)
             stats = self._report_stats(progress, turns, elapsed_sec)
             mode = row.mode
 
+        report_source = "rule"
         if mode != "rule" and configuration_status(self.owner.settings)["configured"]:
+            report_source = "model"
             content, error = await self._model_report(runtime, rounds, elapsed_sec)
         else:
             content, error = self._rule_report(runtime, progress, turns), None
@@ -167,7 +169,7 @@ class ReportService:
             row.updated_at = utc_now()
             if error is None:
                 row.status = "ready"
-                row.source = "model" if mode != "rule" else "rule"
+                row.source = report_source
                 row.report_json = content.model_dump(mode="json")
                 row.error_code = None
                 row.error_message = None
@@ -213,38 +215,31 @@ class ReportService:
         for item in answers:
             if item.objective_id:
                 by_objective.setdefault(item.objective_id, []).append(item.sequence)
-        status_map = {"covered": "covered", "skipped": "missed", "active": "partial"}
         evaluations: list[ReportEvaluation] = []
         for objective in runtime.objectives:
             state = progress.state(objective.id)
-            status = status_map.get(state.status, "missed")
             sequences = by_objective.get(objective.id, [])
             evaluations.append(ReportEvaluation(
                 objective_id=objective.id,
-                status=status,
+                status="partial" if sequences else "missed",
                 comment=(
                     f"规则模式统计：问 {state.asked} 轮，追问 {state.followups} 次，"
                     f"最终状态 {state.status}；语义评价需用模型模式生成。"
                 ),
                 turn_sequences=sequences[:4],
             ))
-        covered = sum(1 for item in evaluations if item.status == "covered")
-        overall = "solid" if covered >= max(1, len(evaluations)) else (
-            "mixed" if covered else "weak"
-        )
+        answered = sum(bool(item.turn_sequences) for item in evaluations)
         return ReportContent(
-            overall=overall,
+            overall="mixed",
             summary=(
                 f"规则模式复盘：共 {len(answers)} 轮回答，"
-                f"覆盖 {covered}/{len(evaluations)} 个目标。"
-                "要获得逐目标评价、弱项与练习建议，请用模型模式生成复盘。"
+                f"回答涉及 {answered}/{len(evaluations)} 个目标。"
+                "这里只统计参与情况，不判断技术覆盖或能力等级。"
             ),
             evaluations=evaluations,
-            weak_topics=[
-                item.topic for item in runtime.objectives
-                if progress.state(item.id).status not in {"covered", "skipped"}
-            ][:5],
-            suggestions=["用 Qwen 面试官模式重新生成复盘，获取逐目标评价与练习建议。"],
+            weak_topics=[],
+            risks=["规则统计不作语义评价；partial/mixed 是兼容字段，不表示能力等级。"],
+            suggestions=["配置 Qwen 后在新场次选择模型模式，获取逐目标评价与练习建议。"],
         )
 
     def _sanitize_report(
@@ -273,8 +268,10 @@ class ReportService:
         )
 
     @staticmethod
-    def _report_rounds(turns: list[InterviewTurn]) -> list[dict[str, object]]:
-        """问答成对压缩：每轮给模型问题、回答、目标与当时的判定。"""
+    def _report_rounds(
+        turns: list[InterviewTurn], *, include_decisions: bool = True,
+    ) -> list[dict[str, object]]:
+        """问答成对压缩；纯题库的原题推进标记不作为技术评价依据。"""
         question_by_id = {
             item.id: item for item in turns if item.role == "interviewer"
         }
@@ -283,7 +280,7 @@ class ReportService:
             if item.role != "candidate" or item.answers_turn_id is None:
                 continue
             question = question_by_id.get(item.answers_turn_id)
-            decision = item.decision_json or {}
+            decision = (item.decision_json or {}) if include_decisions else {}
             rounds.append({
                 "sequence": item.sequence,
                 "objective_id": item.objective_id,
@@ -293,6 +290,8 @@ class ReportService:
                 "decision": {
                     "objective_status": decision.get("objective_status", ""),
                     "observation": (decision.get("observation") or "")[:120],
+                    "point_assessments": decision.get("point_assessments", []),
+                    "coverage_note": decision.get("coverage_note", ""),
                 },
             })
         return rounds

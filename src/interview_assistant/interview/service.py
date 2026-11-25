@@ -15,6 +15,9 @@ from interview_assistant.ai.qwen import ModelError, QwenModel, configuration_sta
 from interview_assistant.config import Settings
 from interview_assistant.database import utc_now
 from interview_assistant.interview import rules, variety
+from interview_assistant.interview.evidence import (
+    coverage_complete, evidence_ledger, objective_history, valid_assessments,
+)
 from interview_assistant.interview.analysis import TurnAnalysisService
 from interview_assistant.interview.execution import check_execution_owner, execution_lease
 from interview_assistant.interview.models import (
@@ -233,6 +236,9 @@ class InterviewService:
                 max_followups=objective.max_followups,
                 time_budget_sec=objective.time_budget_sec,
                 elapsed_sec=objective_seconds(progress.state(objective.id), elapsed),
+                probe_points=objective.probe_points,
+                switch_condition=objective.switch_condition,
+                point_assessments=evidence_ledger(objective, turns) if objective.probe_points else [],
             )
             for objective in runtime.objectives
         ]
@@ -841,7 +847,7 @@ class InterviewService:
             avoid = await self._avoid_questions(row.plan_id, session_id)
             await self._question_usage(row.plan_id, session_id)
             messages: list[object] = []
-            if mode != "rule":
+            if mode != "rule" and runtime.resume_id is not None:
                 messages = list(decision_messages(
                     runtime=runtime, objective=objective, state=state, progress=progress,
                     question_text=question_text, answer_text=answer_text, recent=recent,
@@ -850,6 +856,9 @@ class InterviewService:
                     base_remaining=base_remaining,
                     asked=asked, avoid=avoid,
                     introduction=self.opening.context(progress, turns),
+                    answer_turn_id=answer_turn_id,
+                    target_history=objective_history(objective, turns, before_sequence=answer_turn.sequence),
+                    evidence=[item.model_dump(mode="json") for item in evidence_ledger(objective, turns)],
                 ))
         return DecisionContext(
             runtime=runtime, objective=objective, state=state, progress=progress,
@@ -883,7 +892,15 @@ class InterviewService:
         if context is None:
             return
         model: QwenModel | None = None
-        if context.mode == "rule":
+        if context.runtime.resume_id is None:
+            # 纯题库只推进冻结原题，不需要出题模型，也不按回答长度评价技术水平。
+            # 保留场次 mode，让独立分析任务与整场复盘继续按用户选择执行。
+            decision = DecisionDraft(
+                objective_status="insufficient",
+                reason="纯题库仅推进原题，本步未做语义评价；题目耗尽不代表技术达标。",
+            )
+            elapsed_ms = 0
+        elif context.mode == "rule":
             decision = rules.decide(
                 context.answer_text,
                 followups_remaining=(
@@ -908,7 +925,8 @@ class InterviewService:
                     prompt_version=PROMPT_VERSION,
                     schema_version=DECISION_SCHEMA_VERSION,
                     temperature=self.settings.qwen_interview_temperature,
-                    max_tokens=DECISION_MAX_TOKENS,
+                    max_tokens=(2000 if context.objective.questioning_policy == "dynamic.v1"
+                                else DECISION_MAX_TOKENS),
                 ):
                     # 未校验的措辞不能先展示：额度、来源和并发状态以落库时为准。
                     pass
@@ -958,6 +976,23 @@ class InterviewService:
                 objective = self._objective(runtime, answer_turn.objective_id)
                 if objective is None:
                     return
+                assessments = []
+                coverage_note = ""
+                coverage_rejected = False
+                if objective.questioning_policy == "dynamic.v1":
+                    ledger = {item.point_id: item for item in evidence_ledger(objective, turns)}
+                    updates = valid_assessments(
+                        objective, decision.point_assessments, turns,
+                        through_sequence=answer_turn.sequence,
+                    ) if row.mode == "model" else []
+                    ledger.update({item.point_id: item for item in updates})
+                    assessments = list(ledger.values())
+                    if len(updates) < len(decision.point_assessments):
+                        coverage_note = "部分考察点引用未通过校验，未采纳。"
+                    if decision.objective_status == "covered" and not coverage_complete(objective, assessments):
+                        coverage_rejected = row.mode == "model"
+                        decision = decision.model_copy(update={"objective_status": "partial"})
+                        coverage_note = "必填考察点证据不足，未采纳模型的完整覆盖判断。" if row.mode == "model" else "规则模式不判断技术覆盖，按额度推进。"
                 state = progress.state(objective.id)
                 elapsed = self.elapsed(row, progress)
                 remaining = runtime.duration_target_sec - elapsed
@@ -994,6 +1029,25 @@ class InterviewService:
                 substantive = len(answer_text.strip()) >= MIN_SUBSTANTIVE_ANSWER
                 spoken = decision.spoken
                 followup_requested = decision.follow_up_needed
+                if coverage_rejected and follow_up_allowed and substantive:
+                    # 模型无依据宣告 covered 时不能直接跳过：用剩余额度核对缺口，
+                    # 不补一次收费调用，也不把追问伪装为基础题。原句已追问则照常校验。
+                    if not followup_requested or not spoken:
+                        supported = {item.point_id for item in assessments if item.status == "covered"}
+                        asked_texts = {"".join(turn.text.split()).casefold()
+                                       for turn in turns if turn.role == "interviewer"}
+                        spoken = ""
+                        for point in objective.probe_points:
+                            if not point.required or point.id in supported:
+                                continue
+                            question = (
+                                f"关于「{plain_text(objective.topic)[:60]}」，"
+                                f"请结合亲自做过的例子补充说明：{plain_text(point.description)[:120]}。"
+                            )
+                            if "".join(question.split()).casefold() not in asked_texts:
+                                spoken = question
+                                break
+                        followup_requested = bool(spoken)
                 repeated = any(
                     "".join(turn.text.split()).casefold() == "".join(spoken.split()).casefold()
                     for turn in turns if turn.role == "interviewer" and spoken
@@ -1071,6 +1125,11 @@ class InterviewService:
                 else:
                     state.status = "covered"
 
+                if (objective.questioning_policy == "dynamic.v1" and next_turn is None
+                        and not coverage_complete(objective, assessments)):
+                    coverage_note = (coverage_note + " 本目标已推进，仍有必填证据缺口；"
+                                     "推进或额度耗尽不代表技术达标。").strip()
+
                 if next_turn is not None:
                     created_turn = await self._create_turn(row, progress, next_turn)
                     saved_question = created_turn.text
@@ -1103,6 +1162,8 @@ class InterviewService:
                     observation=decision.observation[:160],
                     reason=decision.reason[:80],
                     followups_used=progress.followups_used,
+                    point_assessments=assessments,
+                    coverage_note=coverage_note,
                 ).model_dump(mode="json")
                 answer_turn.elapsed_ms = elapsed_ms
                 if model is not None:

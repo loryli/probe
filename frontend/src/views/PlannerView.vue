@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
-import { apiRequest, postJson } from '../api/common'
+import { apiRequest, patchJson, postJson } from '../api/common'
+import PlanObjectiveSources from '../components/PlanObjectiveSources.vue'
+import ObjectiveProbePoints from '../components/ObjectiveProbePoints.vue'
+import type { ProbeDepth, ProbePoint } from '../types'
 
 interface PlanMemory {
   id: string
@@ -11,8 +14,28 @@ interface PlanMemory {
   evidence: Array<{ turn_id: string; quote: string }>
   observed_at: string
 }
-interface PlanOptions { resumes: Array<{ id: string; name: string; content_version: number; is_active: boolean }>; versions: Array<{ version: number; name: string; content_sha256: string; created_at: string }>; projects: Array<{ id: string; name: string; source_version: number; tech_stack: string[]; fact_count: number }>; questions: Array<{ id: string; question_text: string; content_version: number }>; question_total: number; memories: PlanMemory[]; selected_resume_id: string | null; selected_version: number | null; model: Record<string, unknown>; limits: Record<string, number> }
-interface Plan { id: string; resume_id: string | null; source_version: number | null; status: string; revision: number; provider: string; schema_version: string; inputs: { mode: 'model' | 'rule'; resume_id: string | null; source_version: number | null; project_ids: string[]; question_ids: string[]; direction: string; project_ratio: number; duration_minutes: number; max_total_followups: number | null; memory_ids?: string[] | null }; snapshot: { resume_name: string; projects: Array<{ id: string; name: string; facts: Array<{ id: string; fact_type: string; content: string; evidence_quote: string | null }> }>; questions: Array<{ id: string; question_text: string }>; memories?: PlanMemory[] } | null; result: { schema_version: string; session_summary: string; objectives: Array<{ id: string; topic: string; source_preference: string; priority: string; observable_evidence: string[]; project_fact_ids: string[]; question_ids: string[]; time_budget_sec: number; max_followups: number; completion_rule: string }>; source_time_budget_sec: Record<string, number>; opening_buffer_sec: number; closing_buffer_sec: number; duration_target_sec: number; constraints: { max_total_followups: number; duration_is_soft: boolean }; limitations: string[]; notes: { system: string[]; model: string[]; policy: string[] }; coverage: { facts_used: number; facts_total: number; questions_used: number; questions_total: number; projects_used: number; projects_total: number } | null } | null; error_code: string | null; error_message: string | null; elapsed_ms: number | null; created_at: string; confirmed_at: string | null }
+type TargetLevel = 'entry' | 'junior' | 'mid' | 'senior'
+type Priority = 'high' | 'medium' | 'low'
+interface QuestionOption { id: string; question_text: string; content_version: number; category: string; tags: string[]; difficulty: string }
+interface PlanOptions { resumes: Array<{ id: string; name: string; content_version: number; is_active: boolean }>; versions: Array<{ version: number; name: string; content_sha256: string; created_at: string }>; projects: Array<{ id: string; name: string; source_version: number; tech_stack: string[]; fact_count: number }>; questions: QuestionOption[]; question_total: number; recommended_question_ids: string[]; memories: PlanMemory[]; selected_resume_id: string | null; selected_version: number | null; model: Record<string, unknown>; limits: Record<string, number> }
+interface Goal {
+  id: string
+  topic: string
+  source_preference: 'project' | 'question_bank'
+  priority: Priority
+  observable_evidence: string[]
+  project_fact_ids: string[]
+  question_ids: string[]
+  time_budget_sec: number
+  max_followups: number
+  completion_rule: string
+  probe_points?: ProbePoint[]
+  switch_condition?: string
+  questioning_policy?: string
+  bank_queue_ids?: string[] | null
+  reference_warnings?: string[]
+}
+interface Plan { id: string; resume_id: string | null; source_version: number | null; status: string; revision: number; provider: string; schema_version: string; inputs: { mode: 'model' | 'rule'; resume_id: string | null; source_version: number | null; project_ids: string[]; question_ids: string[]; direction: string; target_role?: string; target_level?: TargetLevel | null; target_depth?: ProbeDepth | null; project_ratio: number; duration_minutes: number; max_total_followups: number | null; memory_ids?: string[] | null }; snapshot: { resume_name: string; projects: Array<{ id: string; name: string; facts: Array<{ id: string; fact_type: string; content: string; evidence_quote: string | null }> }>; questions: Array<{ id: string; question_text: string }>; memories?: PlanMemory[] } | null; result: { schema_version: string; session_summary: string; objectives: Goal[]; excluded_objectives?: Goal[]; objective_order?: string[]; source_time_budget_sec: Record<string, number>; opening_buffer_sec: number; closing_buffer_sec: number; duration_target_sec: number; constraints: { max_total_followups: number; duration_is_soft: boolean }; limitations: string[]; notes: { system: string[]; model: string[]; policy: string[] }; coverage: { facts_used: number; facts_total: number; questions_used: number; questions_total: number; projects_used: number; projects_total: number } | null } | null; error_code: string | null; error_message: string | null; elapsed_ms: number | null; created_at: string; confirmed_at: string | null }
 interface PlanSummary { id: string; status: string; resume_id: string | null; source_version: number | null; direction: string; duration_minutes: number; objective_count: number; created_at: string; confirmed_at: string | null }
 
 const options = ref<PlanOptions | null>(null)
@@ -26,7 +49,7 @@ const selectedProjects = ref<string[]>([])
 const selectedQuestions = ref<string[]>([])
 const selectedMemoryIds = ref<string[]>([])
 const memoryOptions = computed(() => options.value?.memories ?? [])
-const config = ref({ mode: 'model' as 'model' | 'rule', direction: '', duration_minutes: 45, project_ratio: 0.5, max_total_followups: 6 })
+const config = ref({ mode: 'model' as 'model' | 'rule', direction: '', target_role: '', target_level: '' as TargetLevel | '', target_depth: '' as ProbeDepth | '', duration_minutes: 45, project_ratio: 0.5, max_total_followups: 6 })
 const followupMode = ref<'auto' | 'disabled' | 'limited'>('auto')
 const loading = ref(false)
 const generating = ref(false)
@@ -42,6 +65,21 @@ const projectsForVersion = computed(() => options.value?.projects.filter((item) 
 const maxQuestions = computed(() => options.value?.limits.max_questions ?? 40)
 const sourceBalance = computed(() => Math.round(config.value.project_ratio * 100))
 const pendingPlanRequest = ref<{ signature: string; id: string } | null>(null)
+const levelLabels = { entry: '校招 / 入门', junior: '初级', mid: '中级', senior: '高级' }
+const depthLabels = { foundation: '基础概念', practice: '实际排查', tradeoff: '架构取舍', operations: '线上治理' }
+const levelDepth = { entry: 'foundation', junior: 'practice', mid: 'tradeoff', senior: 'operations' } as const
+const priorities = { high: '高优先级', medium: '中优先级', low: '低优先级' }
+const goalCards = computed(() => {
+  const result = plan.value?.result
+  if (!result) return []
+  const items = [
+    ...result.objectives.map((goal) => ({ goal, enabled: true })),
+    ...(result.excluded_objectives ?? []).map((goal) => ({ goal, enabled: false })),
+  ]
+  const order = result.objective_order ?? []
+  return order.length ? items.sort((a, b) => order.indexOf(a.goal.id) - order.indexOf(b.goal.id)) : items
+})
+const manuallySelected = ref(false)
 let syncingOptions = false
 
 onBeforeRouteLeave(() => {
@@ -57,6 +95,10 @@ async function loadOptions(resumeId?: string, version?: number) {
   const params = new URLSearchParams()
   if (resumeId) params.set('resume_id', resumeId)
   if (version) params.set('source_version', String(version))
+  const focus = `${config.value.target_role.trim()} ${config.value.direction.trim()}`.trim()
+  const depth = config.value.target_depth || (config.value.target_level && levelDepth[config.value.target_level])
+  if (focus) params.set('focus', focus)
+  if (depth) params.set('depth', depth)
   options.value = await apiRequest<PlanOptions>(`/interview-plans/options${params.size ? `?${params}` : ''}`)
   if (!selectedResume.value) selectedResume.value = options.value.selected_resume_id ?? options.value.resumes[0]?.id ?? ''
   if (!selectedVersion.value || !resumeId) selectedVersion.value = options.value.selected_version ?? options.value.resumes.find((item) => item.id === selectedResume.value)?.content_version ?? 1
@@ -71,7 +113,7 @@ async function initialize() {
     selectedResume.value = options.value?.selected_resume_id ?? ''
     selectedVersion.value = options.value?.selected_version ?? 1
     selectAllSources()
-    selectedMemoryIds.value = memoryOptions.value.map((item) => item.id)
+    selectedMemoryIds.value = []
     dirty.value = false
     if (requestedResume) notice.value = `已载入所选简历 v${selectedVersion.value} 的已核对项目。`
   }
@@ -91,7 +133,31 @@ function sampleQuestions() {
   }
   return indices.slice(0, Math.min(maxQuestions.value, pool.length)).sort((a, b) => a - b).map((index) => pool[index].id)
 }
-function selectAllSources() { selectedProjects.value = practiceMode.value === 'resume' ? projectsForVersion.value.map((item) => item.id) : []; selectedQuestions.value = sampleQuestions() }
+function selectAllSources() {
+  selectedProjects.value = practiceMode.value === 'resume' ? projectsForVersion.value.map((item) => item.id) : []
+  selectedQuestions.value = options.value?.recommended_question_ids ?? []
+  manuallySelected.value = false
+}
+function chooseQuestions(ids: string[]) {
+  selectedQuestions.value = ids
+  manuallySelected.value = true
+  dirty.value = true
+}
+async function recommendQuestions() {
+  if (loading.value) return false
+  loading.value = true; error.value = ''; syncingOptions = true
+  try {
+    await loadOptions(practiceMode.value === 'resume' ? selectedResume.value : undefined,
+      practiceMode.value === 'resume' ? selectedVersion.value : undefined)
+    selectedQuestions.value = options.value?.recommended_question_ids ?? []
+    manuallySelected.value = false
+    dirty.value = true
+    return true
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '无法读取推荐题目。'
+    return false
+  } finally { loading.value = false; syncingOptions = false }
+}
 function toggleQuestion(id: string) {
   if (selectedQuestions.value.includes(id)) {
     selectedQuestions.value = selectedQuestions.value.filter((item) => item !== id)
@@ -101,6 +167,7 @@ function toggleQuestion(id: string) {
   } else {
     selectedQuestions.value = questionOrder([...selectedQuestions.value, id])
   }
+  manuallySelected.value = true
   dirty.value = true
 }
 watch(selectedResume, async (id) => {
@@ -121,8 +188,9 @@ function choosePracticeMode(mode: 'question_bank' | 'resume') {
   selectedProjects.value = mode === 'resume' ? projectsForVersion.value.map((item) => item.id) : []
   dirty.value = true
 }
-function nextStep() {
+async function nextStep() {
   if (step.value === 1 && practiceMode.value === 'resume' && !selectedResume.value) { error.value = '请先选择简历，或改为纯题库练习。'; return }
+  if (step.value === 1 && !manuallySelected.value && !(await recommendQuestions())) return
   if (step.value === 2 && !selectedQuestions.value.length && (practiceMode.value === 'question_bank' || !selectedProjects.value.length)) { error.value = '请至少选择一道题或一个已核对项目。'; return }
   step.value = Math.min(3, step.value + 1)
 }
@@ -155,6 +223,8 @@ async function generate() {
     mode: practiceMode.value === 'question_bank' ? 'rule' : config.value.mode, resume_id: practiceMode.value === 'resume' ? selectedResume.value : null,
     source_version: practiceMode.value === 'resume' ? selectedVersion.value : null, project_ids: practiceMode.value === 'resume' ? [...selectedProjects.value] : [],
     question_ids: [...selectedQuestions.value], direction: config.value.direction,
+    target_role: config.value.target_role, target_level: config.value.target_level || null,
+    target_depth: config.value.target_depth || null,
     memory_ids: practiceMode.value === 'resume' && config.value.mode === 'model'
       ? memoryOptions.value.filter((item) => selectedMemoryIds.value.includes(item.id)).map((item) => item.id)
       : [],
@@ -185,6 +255,31 @@ async function readPlan(id: string) {
   try { plan.value = await apiRequest<Plan>(`/interview-plans/${id}`); dirty.value = false }
   catch (cause) { error.value = cause instanceof Error ? cause.message : '读取计划失败。' }
   finally { loading.value = false }
+}
+async function editGoal(goal: Goal, change: { enabled?: boolean; priority?: Priority }) {
+  const current = plan.value
+  if (!current || current.status !== 'ready' || loading.value || generating.value) return
+  loading.value = true; error.value = ''; notice.value = ''
+  try {
+    plan.value = await apiRequest<Plan>(`/interview-plans/${current.id}/objectives`, patchJson({
+      expected_revision: current.revision,
+      objectives: goalCards.value.map(({ goal: item, enabled }) => ({
+        id: item.id,
+        enabled: item.id === goal.id ? change.enabled ?? enabled : enabled,
+        priority: item.id === goal.id ? change.priority ?? item.priority : item.priority,
+      })),
+    }))
+    notice.value = '已保存目标设置并重新分配预算。'
+    await loadHistory()
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '无法调整目标。'
+  } finally { loading.value = false }
+}
+async function changeGoalPriority(goal: Goal, event: Event) {
+  const select = event.target as HTMLSelectElement
+  const priority = select.value as Priority
+  select.value = goal.priority
+  await editGoal(goal, { priority })
 }
 async function confirmPlan() {
   if (loading.value || generating.value) return
@@ -230,7 +325,7 @@ async function adjustPlan() {
   const frozenLimit = plan.value.result?.constraints.max_total_followups ?? 0
   const followupLimit = inputs.max_total_followups === 0 && frozenLimit > 0
     ? frozenLimit : inputs.max_total_followups
-  config.value = { mode: inputs.mode, direction: inputs.direction, duration_minutes: inputs.duration_minutes, project_ratio: inputs.project_ratio, max_total_followups: followupLimit ?? 6 }
+  config.value = { mode: inputs.mode, direction: inputs.direction, target_role: inputs.target_role ?? '', target_level: inputs.target_level ?? '', target_depth: inputs.target_depth ?? '', duration_minutes: inputs.duration_minutes, project_ratio: inputs.project_ratio, max_total_followups: followupLimit ?? 6 }
   followupMode.value = followupLimit == null ? 'auto' : followupLimit === 0 ? 'disabled' : 'limited'
   syncingOptions = true
   try {
@@ -240,7 +335,8 @@ async function adjustPlan() {
     await loadOptions(inputs.resume_id ?? undefined, inputs.source_version ?? undefined)
     selectedProjects.value = [...inputs.project_ids]
     selectedQuestions.value = [...inputs.question_ids]
-    selectedMemoryIds.value = inputs.memory_ids ?? plan.value?.snapshot?.memories?.map((item) => item.id) ?? []
+    manuallySelected.value = true
+    selectedMemoryIds.value = inputs.memory_ids ?? []
     plan.value = null; dirty.value = true; step.value = 1
   } finally { syncingOptions = false }
 }
@@ -270,10 +366,22 @@ onMounted(() => { void initialize() })
         <div v-if="plan" class="plan-record-actions"><span>计划记录 · {{ plan.status === 'running' ? '生成中暂不可删除' : '移除后保留已有面试记录' }}</span><button class="text-action danger-action" :disabled="loading || generating || !!deletingPlanId || plan.status === 'running'" @click="deletePlan()">删除此计划</button></div>
         <template v-if="plan?.result">
           <div class="plan-result-head"><div><span class="plan-status-badge" :class="`state-${plan.status}`">{{ plan.status === 'confirmed' ? '已确认' : plan.status === 'ready' ? '待确认' : plan.status }}</span><p class="eyebrow">{{ plan.result.schema_version }} · {{ plan.provider }}</p><h2>{{ plan.inputs.direction || '模拟面试计划' }}</h2><p>{{ plan.resume_id ? `${plan.snapshot?.resume_name} · 简历 v${plan.source_version}` : '纯题库练习 · 无需简历和项目' }} · {{ plan.inputs.duration_minutes }} 分钟</p></div><div class="plan-detail-actions"><button class="text-action" @click="adjustPlan()">调整配置并生成新计划 →</button></div></div>
+          <p v-if="plan.inputs.target_role || plan.inputs.target_level || plan.inputs.target_depth" class="inline-note">
+            {{ [plan.inputs.target_role, plan.inputs.target_level ? levelLabels[plan.inputs.target_level] : '', plan.inputs.target_depth ? depthLabels[plan.inputs.target_depth] : ''].filter(Boolean).join(' · ') }}
+          </p>
           <section v-if="plan.resume_id" class="pending-plan-note" aria-label="模拟面试流程"><strong>自我介绍 → 项目介绍 → 动态深入提问 → 复盘</strong><p>面试开始后先听你介绍，再结合介绍、简历资料和本计划的目标提问。这里规划考察方向与预算，不提前固定整场题单。</p></section><div class="plan-summary"><span class="eyebrow">PLANNING INTENT</span><p>{{ plan.result.session_summary }}</p></div>
           <div class="budget-strip"><div v-if="plan.resume_id"><span>项目经历</span><b>{{ formatTime(plan.result.source_time_budget_sec.project || 0) }}</b></div><div><span>题库问题</span><b>{{ formatTime(plan.result.source_time_budget_sec.question_bank || 0) }}</b></div><div><span>开场 / 收尾</span><b>{{ formatTime(plan.result.opening_buffer_sec) }} / {{ formatTime(plan.result.closing_buffer_sec) }}</b></div><div><span>时间属性</span><b>参考预算 · 不强制到时结束</b></div></div>
           <div class="result-subhead"><div><p class="eyebrow">WHAT THIS SESSION WILL EXPLORE</p><h3>考察目标</h3></div><span>{{ plan.result.objectives.length }} 项</span></div>
-          <article v-for="(objective, index) in plan.result.objectives" :key="objective.id" class="objective-card"><div class="objective-number">{{ String(index + 1).padStart(2, '0') }}</div><div class="objective-main"><div class="objective-title-row"><h4>{{ objective.topic }}</h4><span class="priority-tag" :class="`priority-${objective.priority}`">{{ objective.priority === 'high' ? '高优先级' : objective.priority === 'medium' ? '中优先级' : '低优先级' }}</span></div><p>{{ objective.completion_rule || '根据回答中的可观察证据判断目标覆盖。' }}</p><div class="evidence-list"><span v-for="item in objective.observable_evidence" :key="item">{{ item }}</span></div><div class="objective-meta"><span>{{ objective.source_preference === 'project' ? '项目依据' : '题库依据' }}</span><span>{{ formatTime(objective.time_budget_sec) }}</span><span>最多追问 {{ objective.max_followups }} 次</span></div></div></article>
+          <article v-for="({ goal: objective, enabled }, index) in goalCards" :key="objective.id" class="objective-card"><div class="objective-number">{{ String(index + 1).padStart(2, '0') }}</div><div class="objective-main"><div class="objective-title-row"><h4>{{ objective.topic }}</h4><span class="priority-tag" :class="`priority-${objective.priority}`">{{ priorities[objective.priority] }}</span></div><p>{{ objective.completion_rule || '根据回答中的可观察证据判断目标覆盖。' }}</p><div class="evidence-list"><span v-for="item in objective.observable_evidence" :key="item">{{ item }}</span></div><div class="objective-meta"><span>{{ objective.source_preference === 'project' ? '项目依据' : '题库依据' }}</span><template v-if="enabled"><span>{{ formatTime(objective.time_budget_sec) }}</span><span>最多追问 {{ objective.max_followups }} 次</span></template><span v-else>本次不考察</span></div>
+            <div v-if="plan.status === 'ready' && plan.result.schema_version === 'planner.v2'" class="goal-review-controls">
+              <label>优先级 <select :value="objective.priority" :disabled="loading" @change="changeGoalPriority(objective, $event)"><option v-for="(label, value) in priorities" :key="value" :value="value">{{ label }}</option></select></label>
+              <button v-if="plan.resume_id" type="button" class="button button-outline" :disabled="loading || (enabled && plan.result.objectives.length <= 1)" @click="editGoal(objective, { enabled: !enabled })">{{ enabled ? '本次不考察' : '恢复考察' }}</button>
+            </div>
+            <p v-for="warning in objective.reference_warnings ?? []" :key="warning" class="inline-note">{{ warning }}</p>
+            <ObjectiveProbePoints :key="`${plan.id}:${objective.id}:probes`" :points="objective.probe_points ?? []" :switch-condition="objective.switch_condition" />
+            <p v-if="objective.questioning_policy === 'dynamic.v1'" class="inline-note">项目首问后按回答动态追问；最多追加 {{ objective.max_followups }} 问，退出不等于技术达标。</p>
+            <PlanObjectiveSources :key="`${plan.id}:${objective.id}`" :fact-ids="objective.project_fact_ids" :question-ids="objective.question_ids" :queue-ids="objective.bank_queue_ids" :snapshot="plan.snapshot" :resume-version="plan.source_version" />
+          </div></article>
           <section v-if="plan.result.coverage && plan.resume_id" class="coverage-strip"><div><b>{{ plan.result.coverage.facts_used }} / {{ plan.result.coverage.facts_total }}</b><span>项目事实</span></div><div><b>{{ plan.result.coverage.questions_used }} / {{ plan.result.coverage.questions_total }}</b><span>题库问题</span></div><div><b>{{ plan.result.coverage.projects_used }} / {{ plan.result.coverage.projects_total }}</b><span>项目</span></div></section>
           <details v-if="plan.snapshot?.memories?.length" class="plan-memory">
             <summary>计划快照中的记忆 · {{ plan.snapshot.memories.length }} 条</summary>
@@ -286,7 +394,7 @@ onMounted(() => { void initialize() })
             </article>
           </details>
           <div v-if="plan.result.limitations.length || plan.result.notes?.policy?.length" class="limitations"><p class="eyebrow">需要留意</p><p v-for="item in [...plan.result.limitations, ...(plan.result.notes?.policy || [])]" :key="item">{{ item }}</p></div>
-          <footer class="plan-result-footer"><span>依据快照已固定；再次调整会创建一份新计划。</span><button v-if="plan.status === 'ready'" class="button button-primary" :disabled="loading" @click="confirmPlan()">确认计划</button><RouterLink v-else-if="plan.status === 'confirmed'" class="button button-primary" :to="{ path: '/interviews', query: { plan: plan.id } }">按此计划开始练习 ↗</RouterLink><span v-else>当前状态不可确认</span></footer>
+          <footer class="plan-result-footer"><span>确认后目标、预算和资料版本将固定。</span><button v-if="plan.status === 'ready'" class="button button-primary" :disabled="loading" @click="confirmPlan()">确认计划</button><RouterLink v-else-if="plan.status === 'confirmed'" class="button button-primary" :to="{ path: '/interviews', query: { plan: plan.id } }">按此计划开始练习 ↗</RouterLink><span v-else>当前状态不可确认</span></footer>
         </template>
         <template v-else-if="plan">
           <section v-if="plan.status === 'running'" class="plan-failure" role="status"><span class="plan-status-badge">处理中</span><h2>计划正在生成。</h2><p>原配置与资料快照已保存。读取同一计划只查询结果，不会重复调用模型。</p><button class="button button-primary" :disabled="loading" @click="readPlan(plan.id)">读取原计划结果</button></section><section v-else class="plan-failure"><span class="plan-status-badge state-failed">生成未完成</span><p class="eyebrow">PLAN REQUEST · {{ plan.provider }}</p><h2>这份计划没有生成结果。</h2><p>{{ plan.error_message || plan.error_code || '原配置仍保留。你可以检查配置后重新发起一次生成。' }}</p><dl><div><dt>训练方向</dt><dd>{{ plan.inputs.direction || '未填写' }}</dd></div><div><dt>资料版本</dt><dd>{{ plan.resume_id ? `${plan.snapshot?.resume_name || '简历'} · v${plan.source_version}` : '纯题库练习' }}</dd></div></dl><button v-if="plan.status === 'failed' && plan.provider === 'qwen'" class="button button-primary" :disabled="loading || generating" @click="generateRuleFallback()">使用原配置生成规则计划（不调用模型）</button><button class="button button-outline" :disabled="loading || generating" @click="adjustPlan()">返回原配置调整 →</button></section>
@@ -295,7 +403,7 @@ onMounted(() => { void initialize() })
           <div v-if="pendingPlanRequest && !generating" class="pending-plan-note" role="status"><p>上一次请求结果尚未确认，先读取原计划可避免重复生成。</p><button class="text-action" :disabled="loading" @click="readPlan(pendingPlanRequest.id)">读取原计划结果 →</button></div>
           <div v-if="practiceMode === 'resume' && options && !options.resumes.length" class="pending-plan-note"><p>简历面试需要一份已保存的简历和核对过的项目。上传新简历，或在下方切换为题库练习。</p><RouterLink to="/materials">上传简历 →</RouterLink></div>
           <fieldset class="plan-config" :disabled="generating || loading">
-          <div class="planner-form-head"><div><p class="eyebrow">BUILD A SESSION PLAN</p><h2>新建训练计划</h2></div><div class="planner-steps"><button v-for="n in 3" :key="n" :class="{ active: step === n, done: step > n }" @click="step = n">0{{ n }}</button></div></div>
+          <div class="planner-form-head"><div><p class="eyebrow">BUILD A SESSION PLAN</p><h2>新建训练计划</h2></div><div class="planner-steps"><button v-for="n in 3" :key="n" :class="{ active: step === n, done: step > n }" :disabled="n > step" @click="step = n">0{{ n }}</button></div></div>
           <div v-if="step === 1" class="plan-step">
             <div class="step-intro"><span>01</span><div><h3>选择练习方式</h3></div></div>
             <div class="practice-mode-choice" role="group" aria-label="练习方式">
@@ -309,12 +417,19 @@ onMounted(() => { void initialize() })
               <RouterLink class="text-action" to="/materials">上传新的简历 →</RouterLink>
             </div>
             <p v-else class="inline-note">纯题库模式由程序整理计划，不调用模型。</p>
+            <div class="form-grid">
+              <label>目标岗位<input v-model="config.target_role" maxlength="80" placeholder="例如：大模型应用开发" @input="dirty = true" /></label>
+              <label>目标层级<select v-model="config.target_level" @change="dirty = true"><option value="">不限</option><option v-for="(label, value) in levelLabels" :key="value" :value="value">{{ label }}</option></select></label>
+              <label>考察深度<select v-model="config.target_depth" @change="dirty = true"><option value="">随层级或资料确定</option><option v-for="(label, value) in depthLabels" :key="value" :value="value">{{ label }}</option></select></label>
+              <label class="wide-field">训练方向<input :value="config.direction" maxlength="500" placeholder="例如：RAG 可靠性、Agent 状态管理与服务交付" @input="updateConfig('direction', ($event.target as HTMLInputElement).value)"/></label>
+            </div>
           </div>
-          <div v-else-if="step === 2" class="plan-step"><div class="step-intro"><span>02</span><div><h3>材料范围</h3></div></div><template v-if="practiceMode === 'resume'"><div class="source-heading"><b>项目经历</b><button class="text-action" @click="selectedProjects = selectedProjects.length ? [] : projectsForVersion.map((item) => item.id)">{{ selectedProjects.length ? '清空' : '全选' }}</button></div><label v-for="item in projectsForVersion" :key="item.id" class="source-option"><input type="checkbox" :checked="selectedProjects.includes(item.id)" @change="selectedProjects = toggle(item.id, selectedProjects); dirty = true"/><span><strong>{{ item.name }}</strong><small>{{ item.fact_count }} 条已保存事实 · {{ item.tech_stack.join(' / ') }}</small></span><i>v{{ item.source_version }}</i></label><p v-if="!projectsForVersion.length" class="inline-note">该版本尚无项目事实。可只使用题库题。</p></template><div class="source-heading second-source"><b>个人题库 · {{ options?.question_total || 0 }} 道可用题，已选 {{ selectedQuestions.length }} / {{ maxQuestions }}</b><span class="source-actions"><button class="text-action" @click="selectedQuestions = sampleQuestions(); dirty = true">随机重选 {{ maxQuestions }} 道</button><button class="text-action" @click="selectedQuestions = []; dirty = true">清空</button></span></div><p v-if="options && !options.question_total" class="inline-note">还没有可用题目。<RouterLink to="/">先去个人题库导入、创建或启用题目 →</RouterLink></p><div class="question-source-list"><label v-for="item in options?.questions" :key="item.id" class="question-source"><input type="checkbox" :checked="selectedQuestions.includes(item.id)" @change="toggleQuestion(item.id)"/><span>{{ item.question_text }}</span><small>v{{ item.content_version }}</small></label></div></div>
-          <div v-else class="plan-step"><div class="step-intro"><span>03</span><div><h3>方向与节奏</h3></div></div><div class="form-grid"><label class="wide-field">训练方向<input :value="config.direction" maxlength="500" placeholder="例如：RAG 可靠性、Agent 状态管理与服务交付" @input="updateConfig('direction', ($event.target as HTMLInputElement).value)"/></label><label>目标时长<select :value="config.duration_minutes" @change="updateConfig('duration_minutes', Number(($event.target as HTMLSelectElement).value))"><option v-for="minutes in [20,30,45,60,90,120]" :key="minutes" :value="minutes">{{ minutes }} 分钟</option></select></label><label v-if="practiceMode === 'resume'">追问设置<select v-model="followupMode" @change="dirty = true"><option value="auto">自动分配额度</option><option value="disabled">禁止额外追问</option><option value="limited">指定全场上限</option></select></label><label v-if="practiceMode === 'resume' && followupMode === 'limited'">追问总上限<input type="number" min="1" max="30" :value="config.max_total_followups" @input="updateConfig('max_total_followups', Number(($event.target as HTMLInputElement).value))"/></label></div><div v-if="practiceMode === 'resume'" class="ratio-control"><div><b>题源时间比例</b><small>当前项目资料 {{ projectsForVersion.length }} 组 · 题库 {{ options?.questions.length || 0 }} 道</small></div><label>项目 {{ sourceBalance }}%<input type="range" min="0" max="100" :value="sourceBalance" @input="updateConfig('project_ratio', Number(($event.target as HTMLInputElement).value) / 100)"/></label><label>题库 {{ 100 - sourceBalance }}%</label></div><p class="inline-note">目标时长仅作节奏参考，不强制结束。</p></div>
+          <div v-else-if="step === 2" class="plan-step"><div class="step-intro"><span>02</span><div><h3>材料范围</h3></div></div><template v-if="practiceMode === 'resume'"><div class="source-heading"><b>项目经历</b><button class="text-action" @click="selectedProjects = selectedProjects.length ? [] : projectsForVersion.map((item) => item.id)">{{ selectedProjects.length ? '清空' : '全选' }}</button></div><label v-for="item in projectsForVersion" :key="item.id" class="source-option"><input type="checkbox" :checked="selectedProjects.includes(item.id)" @change="selectedProjects = toggle(item.id, selectedProjects); dirty = true"/><span><strong>{{ item.name }}</strong><small>{{ item.fact_count }} 条已保存事实 · {{ item.tech_stack.join(' / ') }}</small></span><i>v{{ item.source_version }}</i></label><p v-if="!projectsForVersion.length" class="inline-note">该版本尚无项目事实。可只使用题库题。</p></template><div class="source-heading second-source"><b>个人题库 · {{ options?.question_total || 0 }} 道可用题，已选 {{ selectedQuestions.length }} / {{ maxQuestions }}</b><span class="source-actions"><button class="text-action" @click="recommendQuestions()">按方向推荐</button><button class="text-action" @click="chooseQuestions(sampleQuestions())">随机重选 {{ maxQuestions }} 道</button><button class="text-action" @click="chooseQuestions([])">清空</button></span></div><p v-if="options && !options.question_total" class="inline-note">还没有可用题目。<RouterLink to="/">先去个人题库导入、创建或启用题目 →</RouterLink></p><div class="question-source-list"><label v-for="item in options?.questions" :key="item.id" class="question-source"><input type="checkbox" :checked="selectedQuestions.includes(item.id)" @change="toggleQuestion(item.id)"/><span>{{ item.question_text }}<small v-if="item.category || item.tags?.length || item.difficulty">{{ [item.category, ...(item.tags ?? []), item.difficulty].filter(Boolean).join(' · ') }}</small></span><small>v{{ item.content_version }}</small></label></div></div>
+          <div v-else class="plan-step"><div class="step-intro"><span>03</span><div><h3>时间与追问</h3></div></div><div class="form-grid"><label>目标时长<select :value="config.duration_minutes" @change="updateConfig('duration_minutes', Number(($event.target as HTMLSelectElement).value))"><option v-for="minutes in [20,30,45,60,90,120]" :key="minutes" :value="minutes">{{ minutes }} 分钟</option></select></label><label v-if="practiceMode === 'resume'">追问设置<select v-model="followupMode" @change="dirty = true"><option value="auto">自动分配额度</option><option value="disabled">禁止额外追问</option><option value="limited">指定全场上限</option></select></label><label v-if="practiceMode === 'resume' && followupMode === 'limited'">追问总上限<input type="number" min="1" max="30" :value="config.max_total_followups" @input="updateConfig('max_total_followups', Number(($event.target as HTMLInputElement).value))"/></label></div><div v-if="practiceMode === 'resume'" class="ratio-control"><div><b>题源时间比例</b><small>当前项目资料 {{ projectsForVersion.length }} 组 · 题库 {{ options?.questions.length || 0 }} 道</small></div><label>项目 {{ sourceBalance }}%<input type="range" min="0" max="100" :value="sourceBalance" @input="updateConfig('project_ratio', Number(($event.target as HTMLInputElement).value) / 100)"/></label><label>题库 {{ 100 - sourceBalance }}%</label></div><p class="inline-note">目标时长仅作节奏参考，不强制结束。</p></div>
+          <p v-if="step === 3 && practiceMode === 'resume' && config.mode === 'model'" class="inline-note">AI 规划会参考入选题干和少量复习笔记节选。</p>
           <details v-if="step === 3 && practiceMode === 'resume' && config.mode === 'model'" class="plan-memory">
             <summary>本次采用的记忆 · {{ memoryOptions.filter((item) => selectedMemoryIds.includes(item.id)).length }} / {{ memoryOptions.length }}</summary>
-            <p class="inline-note">最多显示最近 30 条已确认记忆，仅供调整考察优先级。取消勾选只影响本次计划。</p>
+            <p class="inline-note">默认不采用历史记忆。可勾选与本次方向相关的条目，用于调整考察优先级。</p>
             <div class="source-actions">
               <button type="button" class="text-action" :disabled="loading || generating" @click="refreshMemories()">刷新记忆</button>
               <button type="button" class="text-action" :disabled="loading || generating || !memoryOptions.length" @click="selectMemories([])">全部排除</button>

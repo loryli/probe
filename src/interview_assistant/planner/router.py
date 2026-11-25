@@ -6,11 +6,13 @@ from fastapi.responses import JSONResponse
 
 from interview_assistant.api.dependencies import SessionDependency, SettingsDependency
 from interview_assistant.planner.schemas import (
+    Depth,
     PlanConfirm,
     PlanCreate,
     PlanList,
     PlanOptions,
     PlanRead,
+    PlanReview,
     PlanRuntime,
 )
 from interview_assistant.planner.service import PlannerError, PlannerService
@@ -47,9 +49,11 @@ async def plan_options(
     settings: SettingsDependency,
     resume_id: UUID | None = None,
     source_version: Annotated[int | None, Query(ge=1)] = None,
+    focus: Annotated[str, Query(max_length=600)] = "",
+    depth: Depth | None = None,
 ) -> PlanOptions:
     return await PlannerService(session, settings).options(
-        str(resume_id) if resume_id else None, source_version
+        str(resume_id) if resume_id else None, source_version, focus=focus, depth=depth,
     )
 
 
@@ -94,6 +98,13 @@ async def plan_runtime(
     plan_id: UUID, session: SessionDependency, settings: SettingsDependency,
 ) -> PlanRuntime:
     return await PlannerService(session, settings).runtime(str(plan_id))
+
+
+@router.patch("/{plan_id}/objectives", response_model=PlanRead, summary="调整待确认计划的目标与优先级")
+async def review_plan(
+    plan_id: UUID, payload: PlanReview, session: SessionDependency, settings: SettingsDependency,
+) -> PlanRead:
+    return await PlannerService(session, settings).review(str(plan_id), payload)
 
 
 @router.post("/{plan_id}/confirm", response_model=PlanRead,

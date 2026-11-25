@@ -1,8 +1,22 @@
 # Prompt、结构化输出与 API 草案
 
+## 2026-11-25：项目考察点与跨轮证据（已开发，待验收）
+
+- `ObjectiveDraft.probe_points` 是 2–4 个带 `aspect`、`expected_evidence`、`depth` 的考察点。服务端添加 `id` 和 `required`，并保留兼容字段 `description`。新项目目标写入 `switch_condition` 与 `questioning_policy=dynamic.v1`，题库及历史缺省 legacy。模型漏给考察点时回退通用证据维度并在计划中提示，不自动重试。
+- 新字段在既有计划 result/runtime JSON 内冻结。缺省列表为空、策略 legacy，不回填或升级旧已确认计划/场次；没有新增表、列或迁移。`planner.v2` 与 `interview_runtime.v1` 保持兼容的可选字段扩展，提示词版本分别为 planner_prompt.v7 / planner_rule.v5。
+- `DecisionDraft.point_assessments` 为最多 4 个 `{point_id, status: covered|partial|uncertain, evidence: [{turn_id, quote}]}`。每点 1–2 个引用，每段 8–160 字；只接受同场同目标、已保存候选人回答中逐字存在的原文，不接受开场/题目/其他目标/未来轮次。
+- `TurnDecision.point_assessments` 保存合并后的有界证据账本，`coverage_note` 解释校验与退出；`ObjectiveState` 返回 `probe_points`、`switch_condition`、`point_assessments`，供页面展开和定位回答。服务端恢复时重新核对原引用，最新有效 partial/uncertain 可替换旧 covered。
+- 必填点未全部有有效 covered 引用时，实时目标不能保持 covered。无依据的 covered 降为 partial，有剩余额度和实质回答时可用缺失考察点作规则核对追问；否则保留缺口正常推进。新策略后续问题统一消耗追问额度，不存在第二道免费基础题。
+- 决策仍一次模型调用，不自动重试；新策略输出上限 2000 tokens，旧策略 500。输入增加目标最近 6 组有限长问答和有界账本；不等待异步分析、不写长期记忆。实时事实总预算约 14000 UTF-8 字节，长回答约 10000 字节，优先相关片段，引用不能跨省略断点。
+- 流程状态中的 covered 历史上表示目标已推进，不能当成技术评价。规则报告不再根据流程状态推断 solid/weak，兼容字段 partial/mixed 不代表能力；页面明确标为参与统计。模型报告收到考察点与引用，仍需结合原回答独立判断。
+- 旧记录、旧报告不重写。Apifox 重新导入 `/openapi.json` 可看到新增读取字段；新字段继续保存在已有 JSON。
+- `GET /interview-plans/options` 接受 `focus` 与 `depth`，返回 `recommended_question_ids` 和可用题库元数据。`PlanInputs` 新增可选 `target_role`、`target_level`、`target_depth`。无显式记忆 ID 的新请求不采用历史记忆。
+- `PATCH /interview-plans/{plan_id}/objectives` 接收 `expected_revision` 与完整的 `{id, enabled, priority}` 列表。仅待确认计划可修改，至少保留一个目标。停用项保存于 `excluded_objectives`，可恢复。服务端重算预算和额度，不触发模型调用。纯题库计划只支持优先级调整，保留全选原题。
+- `candidate_scope` 收窄至目标实际引用。新简历计划的题库目标用 `bank_queue_ids` 冻结至多两道原题，缺省按旧策略读 `question_ids`。引用有效但文本匹配弱时返回 `reference_warnings` 供人工审查。
+
 ## 当前开场阶段契约
 
-`SessionRead.phase` 和 `TurnRead.stage` 可取 `self_introduction`、`project_introduction`、`technical`。新建简历场次从自我介绍开始，题库场次直接为 technical。阶段和开场问答的轮次映射保存在现有 progress JSON，无新增数据库列；旧 JSON 默认 technical。开场沿用现有提交、SSE、revision 和幂等接口。介绍上下文附保存轮次 ID、最多 4000 字符正文及截断标记，只作未核实数据；不替代原回答，也不作为技术目标覆盖证据。实时提示升级为 interview_prompt.v8，项目问题骨架为 interview_outline_prompt.v3，复盘为 interview_report_prompt.v2。Apifox 可重新导入 `/openapi.json` 获取新增读取字段。
+`SessionRead.phase` 和 `TurnRead.stage` 可取 `self_introduction`、`project_introduction`、`technical`。新建简历场次从自我介绍开始，题库场次直接为 technical。阶段和开场问答的轮次映射保存在现有 progress JSON，无新增数据库列；旧 JSON 默认 technical。开场沿用现有提交、SSE、revision 和幂等接口。介绍上下文附保存轮次 ID、最多 4000 字符正文及截断标记，只作未核实数据；不替代原回答，也不作为技术目标覆盖证据。实时提示升级为 interview_prompt.v10，项目问题骨架为 interview_outline_prompt.v5，复盘为 interview_report_prompt.v3。Apifox 可重新导入 `/openapi.json` 获取新增读取字段。
 
 ## 1. 通用模型调用约定
 
@@ -43,11 +57,11 @@
 
 当前输入 `max_total_followups` 允许空值：`null`/省略为自动额度、`0` 为明确禁止、1–30 为指定全场上限。旧已确认计划的冻结额度不重算。
 
-当前为 `planner_prompt.v5`，输入使用请求内短引用（事实 f1/f2、题目 q1/q2）；输出经精确映射恢复 UUID，再做原有来源和范围校验。未知标识仍拒绝，日志只记录目标序号与无效引用数量。生成失败可由用户主动发起同配置的规则计划，不自动调用备选模型。当前只校验引用 ID 与来源，不验证主题和引用内容的语义相关性。
+当前为 `planner_prompt.v7`，输入使用请求内短引用（事实 f1/f2、题目 q1/q2）；输出经精确映射恢复 UUID，再做原有来源和范围校验。未知标识仍拒绝，日志只记录目标序号与无效引用数量。生成失败可由用户主动发起同配置的规则计划，不自动调用备选模型。当前只校验引用 ID 与来源，不验证主题和引用内容的语义相关性。
 
-面试 SSE 保持 ack/delta/state/error 事件格式；`delta` 只包含已经校验并落库的实际下一问，不转发未通过约束的模型原始增量。模型在内部流式接收，同目标仍有 outline 基础题时，合法 `say` 不一定替换骨架。`ObjectiveState.elapsed_sec` 返回目标有效耗时，暂停时间排除；现有进度 JSON 新字段有向后兼容默认值，无新增数据库列。
+面试 SSE 保持 ack/delta/state/error 事件格式；`delta` 只包含已经校验并落库的实际下一问，不转发未通过约束的模型原始增量。模型在内部流式接收，legacy 同目标仍有 outline 基础题时，合法 `say` 不一定替换骨架；新项目目标首问后只允许额度内动态追问。`ObjectiveState.elapsed_sec` 返回目标有效耗时，暂停时间排除；现有进度 JSON 新字段有向后兼容默认值，无新增数据库列。
 
-当前实现支持纯题库计划：`resume_id/source_version` 可同时为空，`project_ids` 为空、题库至少一题；服务端固定项目比例和额外追问上限为零。页面用规则组织题库目标与预算，不调用规划模型，下一问始终由服务端读取冻结的题库原题。但场次选择模型模式时，当前仍先调用一次实时决策；模型未配置或失败会阻断原题推进，这是已确认的执行问题。目标行为应是纯题库直接推进原题，独立回答分析与复盘不受影响，详见[Planner 与面试提问质量优化](./08-Planner与面试提问质量优化.md#4-纯题库实时决策问题)。简历项目模式继续传真实版本与已核对项目。已确认计划不因资料更新改变，具体接口字段以 `/openapi.json` 为准。
+当前实现支持纯题库计划：`resume_id/source_version` 可同时为空，`project_ids` 为空、题库至少一题；服务端固定项目比例和额外追问上限为零。页面用规则组织题库目标与预算，不调用规划模型，下一问始终由服务端读取冻结的题库原题。2026-11-25 已修正原题推进：模型和规则场次均跳过实时出题决策，不因模型未配置或分析失败阻断下一题；模型场次仍保留独立回答分析与主动生成的复盘。推进使用既有幂等、执行租约、revision 与 SSE 契约，不新增接口或变更数据结构，详见[Planner 与面试提问质量优化](./08-Planner与面试提问质量优化.md#4-纯题库实时决策问题)。简历项目模式继续传真实版本与已核对项目。已确认计划不因资料更新改变，具体接口字段以 `/openapi.json` 为准。
 
 **System 要点**
 

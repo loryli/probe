@@ -4,7 +4,8 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from interview_assistant.planner.schemas import ProbePoint
 
 MAX_ANSWER_CHARS = 8000
 PROJECT_BASE_QUESTIONS = 2
@@ -53,6 +54,17 @@ class SessionBatchDelete(InputModel):
         return value
 
 
+class ProbeQuote(InputModel):
+    turn_id: UUID
+    quote: str = Field(min_length=8, max_length=160)
+
+
+class ProbeAssessment(InputModel):
+    point_id: str = Field(min_length=1, max_length=16)
+    status: Literal["covered", "partial", "uncertain"]
+    evidence: list[ProbeQuote] = Field(min_length=1, max_length=2)
+
+
 class DecisionDraft(InputModel):
     """模型只做本轮判断与措辞；是否追问、切目标与收尾由服务端按配额决定。
 
@@ -69,6 +81,7 @@ class DecisionDraft(InputModel):
     next_question: str = Field(default="", max_length=300)
     observation: str = Field(default="", max_length=160)
     reason: str = Field(default="", max_length=80)
+    point_assessments: list[ProbeAssessment] = Field(default_factory=list, max_length=4)
 
     @model_validator(mode="before")
     @classmethod
@@ -81,7 +94,7 @@ class DecisionDraft(InputModel):
             if key in {
                 "objective_status", "follow_up_needed", "say",
                 "follow_up_question", "next_objective_id", "next_question",
-                "observation", "reason",
+                "observation", "reason", "point_assessments",
             }
         }
         for key, limit in (
@@ -101,6 +114,16 @@ class DecisionDraft(InputModel):
         status = cleaned.get("objective_status")
         if isinstance(status, str):
             cleaned["objective_status"] = status.strip().lower()
+        # 证据格式错误不能卡住下一题，也不能带着错误引用宣告目标达标。
+        assessments = []
+        raw_assessments = cleaned.get("point_assessments")
+        if isinstance(raw_assessments, list):
+            for item in raw_assessments[:4]:
+                try:
+                    assessments.append(ProbeAssessment.model_validate(item))
+                except (ValidationError, TypeError):
+                    continue
+        cleaned["point_assessments"] = assessments
         return cleaned
 
     @property
@@ -244,6 +267,8 @@ class TurnDecision(InputModel):
     observation: str = ""
     reason: str = ""
     followups_used: int = 0
+    point_assessments: list[ProbeAssessment] = Field(default_factory=list)
+    coverage_note: str = ""
 
 
 class TurnAnalysisEvidence(InputModel):
@@ -382,6 +407,9 @@ class ObjectiveState(BaseModel):
     max_followups: int
     time_budget_sec: int
     elapsed_sec: int = 0
+    probe_points: list[ProbePoint] = Field(default_factory=list)
+    switch_condition: str = ""
+    point_assessments: list[ProbeAssessment] = Field(default_factory=list)
 
 
 class SessionRead(BaseModel):

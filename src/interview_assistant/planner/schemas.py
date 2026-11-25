@@ -2,16 +2,17 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 MAX_PROJECTS = 8
 MAX_QUESTIONS = 40
 MAX_OBJECTIVES = 8
 MAX_FACTS_PER_PROJECT = 12
 MAX_QUESTION_TEXT_CHARS = 200
-MAX_FACT_CHARS = 120
-MODEL_QUESTION_CHARS = 80
 MAX_PLAN_MEMORIES = 30
+Priority = Literal["high", "medium", "low"]
+Depth = Literal["foundation", "practice", "tradeoff", "operations"]
+Level = Literal["entry", "junior", "mid", "senior"]
 
 
 def objective_limit(duration_minutes: int) -> int:
@@ -30,6 +31,9 @@ class PlanInputs(InputModel):
     project_ids: list[UUID] = Field(default_factory=list, max_length=MAX_PROJECTS)
     question_ids: list[UUID] = Field(default_factory=list, max_length=MAX_QUESTIONS)
     direction: str = Field(default="", max_length=500)
+    target_role: str = Field(default="", max_length=80)
+    target_level: Level | None = None
+    target_depth: Depth | None = None
     project_ratio: float = Field(default=0.5, ge=0, le=1)
     duration_minutes: int = Field(default=45, ge=10, le=180)
     max_total_followups: int | None = Field(
@@ -37,7 +41,7 @@ class PlanInputs(InputModel):
     )
     memory_ids: list[UUID] | None = Field(
         default=None, max_length=MAX_PLAN_MEMORIES,
-        description="本次采用的已确认记忆；空列表表示不用，null 兼容旧请求的默认选择",
+        description="本次采用的已确认记忆；省略、null 或空列表均表示不主动采用",
     )
 
     @field_validator("project_ids", "question_ids", "memory_ids")
@@ -45,7 +49,7 @@ class PlanInputs(InputModel):
     def unique_ids(cls, values: list[UUID] | None) -> list[UUID] | None:
         return None if values is None else list(dict.fromkeys(values))
 
-    @field_validator("direction")
+    @field_validator("direction", "target_role")
     @classmethod
     def clean_direction(cls, value: str) -> str:
         return value.strip()
@@ -99,6 +103,9 @@ class SnapshotQuestion(InputModel):
     content_version: int
     standard_answer_text: str | None = None
     user_notes: str | None = None
+    category: str = ""
+    tags: list[str] = Field(default_factory=list)
+    difficulty: str = ""
 
 
 class SnapshotMemoryQuote(InputModel):
@@ -142,6 +149,28 @@ def planning_sources(snapshot: PlanSnapshot, inputs: PlanInputs) -> list[str]:
     return (["project"] if project else []) + (["question_bank"] if bank else [])
 
 
+class ProbeDraft(InputModel):
+    aspect: str = Field(min_length=1, max_length=80)
+    expected_evidence: str = Field(min_length=1, max_length=160)
+    depth: Depth
+
+    @field_validator("aspect", "expected_evidence", mode="before")
+    @classmethod
+    def strip_text(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class ProbePoint(InputModel):
+    """目标内稳定的证据槽位；编号由服务端分配，不是预设问题。"""
+
+    id: str = Field(min_length=1, max_length=16)
+    description: str = Field(min_length=1, max_length=120)
+    required: bool = True
+    aspect: str = ""
+    expected_evidence: str = ""
+    depth: Depth | None = None
+
+
 class ObjectiveDraft(InputModel):
     """模型只输出语义骨架；未知字段丢弃，枚举与引用不做纠正。"""
 
@@ -153,6 +182,8 @@ class ObjectiveDraft(InputModel):
     question_ids: list[str] = Field(default_factory=list, max_length=20)
     completion_rule: str = Field(default="", max_length=120)
     max_followups: int = Field(default=1, ge=0, le=10)
+    probe_points: list[ProbeDraft | str] = Field(default_factory=list, max_length=4)
+    switch_condition: str = Field(default="", max_length=160)
 
     @model_validator(mode="before")
     @classmethod
@@ -165,6 +196,7 @@ class ObjectiveDraft(InputModel):
             if key in {
                 "topic", "source_preference", "priority", "observable_evidence",
                 "project_fact_ids", "question_ids", "completion_rule", "max_followups",
+                "probe_points", "switch_condition",
             }
         }
         topic = cleaned.get("topic")
@@ -178,6 +210,22 @@ class ObjectiveDraft(InputModel):
         rule = cleaned.get("completion_rule")
         if isinstance(rule, str):
             cleaned["completion_rule"] = rule.strip()[:120]
+        points = cleaned.get("probe_points")
+        if isinstance(points, list):
+            normalized_points: list[ProbeDraft | str] = []
+            for item in points[:4]:
+                if isinstance(item, str) and item.strip():
+                    normalized_points.append(item.strip()[:120])
+                elif isinstance(item, dict):
+                    try:
+                        normalized_points.append(ProbeDraft.model_validate(item))
+                    except ValidationError:
+                        # 缺字段或深度非法时由服务端提供可审阅的规则考察点。
+                        continue
+            cleaned["probe_points"] = normalized_points
+        condition = cleaned.get("switch_condition")
+        if isinstance(condition, str):
+            cleaned["switch_condition"] = condition.strip()[:160]
         for key in ("project_fact_ids", "question_ids"):
             values = cleaned.get(key)
             if isinstance(values, list):
@@ -258,6 +306,39 @@ class PlanObjective(InputModel):
     time_budget_sec: int
     max_followups: int
     completion_rule: str
+    probe_points: list[ProbePoint] = Field(default_factory=list, max_length=4)
+    switch_condition: str = ""
+    questioning_policy: Literal["legacy", "dynamic.v1"] = "legacy"
+    bank_queue_ids: list[UUID] | None = None
+    followup_request: int | None = Field(default=None, ge=0, le=10)
+    reference_warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_dynamic_points(self) -> "PlanObjective":
+        if self.questioning_policy == "dynamic.v1":
+            ids = {point.id for point in self.probe_points}
+            if (self.source_preference != "project" or len(self.probe_points) < 2
+                    or len(ids) != len(self.probe_points)
+                    or not any(point.required for point in self.probe_points)
+                    or not self.switch_condition.strip()):
+                raise ValueError("Dynamic project objectives require distinct probe points and a switch condition")
+        if self.bank_queue_ids is not None and (
+            self.source_preference != "question_bank" or not self.bank_queue_ids
+            or len(set(self.bank_queue_ids)) != len(self.bank_queue_ids)
+            or not set(self.bank_queue_ids) <= set(self.question_ids)
+        ):
+            raise ValueError("Invalid question queue")
+        return self
+
+
+class ObjectiveEdit(InputModel):
+    id: str = Field(min_length=1, max_length=40)
+    enabled: bool
+    priority: Priority
+
+
+class PlanReview(PlanConfirm):
+    objectives: list[ObjectiveEdit] = Field(min_length=1, max_length=MAX_OBJECTIVES)
 
 
 class PlanNotes(InputModel):
@@ -300,6 +381,8 @@ class PlanOutput(InputModel):
     coverage: PlanCoverage | None = None
     runtime_context: dict[str, str] = Field(default_factory=dict)
     candidate_scope: CandidateScope | None = None
+    excluded_objectives: list[PlanObjective] = Field(default_factory=list)
+    objective_order: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_v2_budgets(self) -> "PlanOutput":
@@ -307,8 +390,15 @@ class PlanOutput(InputModel):
             return self
         if not self.objectives or self.candidate_scope is None:
             raise ValueError("Plan requires objectives and a candidate scope")
-        if len({item.id for item in self.objectives}) != len(self.objectives):
+        objective_ids = [item.id for item in self.objectives + self.excluded_objectives]
+        if len(set(objective_ids)) != len(objective_ids):
             raise ValueError("Duplicate objective ID")
+        if self.objective_order and (len(self.objective_order) != len(objective_ids)
+                                     or set(self.objective_order) != set(objective_ids)):
+            raise ValueError("Invalid objective order")
+        queued = [ref for item in self.objectives + self.excluded_objectives for ref in item.bank_queue_ids or []]
+        if len(queued) != len(set(queued)):
+            raise ValueError("Duplicate scheduled bank question")
         for source in ("project", "question_bank"):
             allocated = sum(
                 item.time_budget_sec
@@ -345,6 +435,14 @@ class PlanRuntimeObjective(BaseModel):
     question_ids: list[UUID]
     observable_evidence: list[str]
     completion_rule: str
+    probe_points: list[ProbePoint] = Field(default_factory=list, max_length=4)
+    switch_condition: str = ""
+    questioning_policy: Literal["legacy", "dynamic.v1"] = "legacy"
+    bank_queue_ids: list[UUID] | None = None
+
+    @property
+    def bank_questions(self) -> list[UUID]:
+        return self.question_ids if self.bank_queue_ids is None else self.bank_queue_ids
 
 
 class PlanRuntime(BaseModel):
@@ -360,6 +458,9 @@ class PlanRuntime(BaseModel):
     schema_version: str
     prompt_version: str
     direction: str
+    target_role: str = ""
+    target_level: Level | None = None
+    target_depth: Depth | None = None
     duration_target_sec: int
     opening_buffer_sec: int
     closing_buffer_sec: int
@@ -439,6 +540,9 @@ class QuestionOption(BaseModel):
     id: UUID
     question_text: str
     content_version: int
+    category: str = ""
+    tags: list[str] = Field(default_factory=list)
+    difficulty: str = ""
 
 
 class PlanOptions(BaseModel):
@@ -452,3 +556,4 @@ class PlanOptions(BaseModel):
     selected_version: int | None
     model: dict[str, object]
     limits: dict[str, int]
+    recommended_question_ids: list[UUID] = Field(default_factory=list)

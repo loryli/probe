@@ -184,7 +184,7 @@ class QuestioningService:
             )
             return SessionOutline(source="fallback")
         assert isinstance(draft, OutlineDraft)
-        known = {item.id for item in targets}
+        known = {item.id: item for item in targets}
         seen = {"".join(plain_text(item.text).split()).casefold()
                 for item in turns if item.role == "interviewer"}
         objectives = []
@@ -192,7 +192,8 @@ class QuestioningService:
             if item.objective_id not in known:
                 continue
             questions = []
-            for question in item.questions:
+            limit = 1 if known[item.objective_id].questioning_policy == "dynamic.v1" else PROJECT_BASE_QUESTIONS
+            for question in item.questions[:limit]:
                 key = "".join(plain_text(question.text).split()).casefold()
                 if key and key not in seen:
                     seen.add(key)
@@ -217,11 +218,12 @@ class QuestioningService:
         objectives: list[OutlineObjective] = []
         for objective in targets:
             facts = self._objective_facts(runtime, objective, seed=seed)
+            limit = 1 if objective.questioning_policy == "dynamic.v1" else PROJECT_BASE_QUESTIONS
             questions = [
                 OutlineQuestion(
                     text=rules.project_question(name, fact_type, content, topic=objective.topic, angle=index)[:300],
                 )
-                for index, (name, fact_type, content) in enumerate(facts[:PROJECT_BASE_QUESTIONS])
+                for index, (name, fact_type, content) in enumerate(facts[:limit])
             ]
             if questions:
                 objectives.append(OutlineObjective(
@@ -235,6 +237,8 @@ class QuestioningService:
         """按「已问过的基础问题数」取骨架题；没有就返回空串，由调用方回退。"""
         items = outline.questions(objective.id)
         index = state.asked - state.followups
+        if objective.questioning_policy == "dynamic.v1" and index > 0:
+            return ""
         if 0 <= index < len(items):
             return items[index].text[:400]
         return ""
@@ -255,8 +259,9 @@ class QuestioningService:
     @staticmethod
     def _base_remaining(objective: PlanRuntimeObjective, state: ObjectiveProgress) -> int:
         if objective.source == "question_bank":
-            return max(0, len(objective.question_ids) - state.cursor)
-        return max(0, PROJECT_BASE_QUESTIONS - (state.asked - state.followups))
+            return max(0, len(objective.bank_questions) - state.cursor)
+        limit = 1 if objective.questioning_policy == "dynamic.v1" else PROJECT_BASE_QUESTIONS
+        return max(0, limit - (state.asked - state.followups))
 
     def _bank_order(
         self, plan_id: str, session_id: str,
@@ -268,8 +273,11 @@ class QuestioningService:
             return cached
         index = {str(item.id): item for item in runtime.materials.questions}
         items = [
-            index[str(item)] for item in objective.question_ids if str(item) in index
+            index[str(item)] for item in objective.bank_questions if str(item) in index
         ]
+        if objective.bank_queue_ids is not None:
+            self._bank_orders[(session_id, objective.id)] = items
+            return items
         ordered = variety.shuffled(
             items, seed=variety.session_seed(session_id), key=lambda item: str(item.id),
         )

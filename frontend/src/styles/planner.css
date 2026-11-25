@@ -314,6 +314,11 @@
 :where(.planner-page) .plan-memory a { font-size: 12px; color: var(--accent-text); text-decoration: none; font-weight: 600; }
 :where(.planner-page) .plan-memory a:hover { text-decoration: underline; }
 
+:where(.planner-page) .goal-review-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; }
+:where(.planner-page) .goal-review-controls label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+:where(.planner-page) .goal-review-controls select { padding: 6px; }
+:where(.planner-page) .question-source span small { display: block; margin-top: 4px; white-space: normal; }
+
 @media (max-width: 820px) {
   :where(.planner-page) .plan-history { max-height: 220px; overflow: auto; }
   :where(.planner-page) .planner-main { min-height: 520px; }
