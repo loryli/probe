@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
@@ -98,6 +99,7 @@ def test_alembic_cli_uses_local_sqlite_without_mysql_configuration(tmp_path, mon
     monkeypatch.setenv("INTERVIEW_DATA_DIR", str(tmp_path))
     command.upgrade(Config(str(config_path)), "head")
     engine = create_engine(f"sqlite:///{(tmp_path / 'interview.sqlite3').as_posix()}")
+    expected_head = ScriptDirectory.from_config(Config(str(config_path))).get_current_head()
     try:
         with engine.connect() as connection:
             assert {"question", "question_version", "question_metadata"}.issubset(
@@ -105,7 +107,7 @@ def test_alembic_cli_uses_local_sqlite_without_mysql_configuration(tmp_path, mon
             )
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0010_question_categories"
+                == expected_head
             )
     finally:
         engine.dispose()

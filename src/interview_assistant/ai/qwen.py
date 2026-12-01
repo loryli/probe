@@ -95,6 +95,11 @@ class QwenModel:
                     timeout=httpx2.Timeout(timeout, connect=10),
                     follow_redirects=False,
                     trust_env=settings.qwen_trust_env,
+                    # 只重试「连接未建立」的抖动：此时还没有收到任何正文，
+                    # 重发不会造成重复输出；已建立连接的失败仍按原样上抛。
+                    transport=httpx2.AsyncHTTPTransport(
+                        retries=2, trust_env=settings.qwen_trust_env,
+                    ),
                 ) as client:
                     async with client.stream(
                         "POST", settings.qwen_base_url + "/chat/completions", json=payload,
@@ -201,6 +206,11 @@ class QwenModel:
                     timeout=httpx2.Timeout(timeout, connect=10),
                     follow_redirects=False,
                     trust_env=settings.qwen_trust_env,
+                    # 只重试「连接未建立」的抖动：此时还没有收到任何正文，
+                    # 重发不会造成重复输出；已建立连接的失败仍按原样上抛。
+                    transport=httpx2.AsyncHTTPTransport(
+                        retries=2, trust_env=settings.qwen_trust_env,
+                    ),
                 ) as client:
                     async with client.stream(
                         "POST", settings.qwen_base_url + "/chat/completions", json=payload,

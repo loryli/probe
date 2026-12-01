@@ -49,8 +49,12 @@ class Question(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    # 迁移 0010 用 ALTER TABLE ADD COLUMN 建该外键（避免重建 question 表），
+    # SQLite 只能反射表级外键的名字与 ondelete，列级外键会丢这两项，因此这里
+    # 不声明 ondelete，保持元数据与库结构一致，alembic check 才不会报假差异。
+    # 库中实际仍是 ON DELETE RESTRICT（SQLite 默认 NO ACTION 行为等价）。
     category_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("question_category.id", ondelete="RESTRICT"), index=True
+        String(36), ForeignKey("question_category.id"), index=True
     )
     question_text: Mapped[str] = mapped_column(content_text)
     standard_answer_text: Mapped[str] = mapped_column(content_text)

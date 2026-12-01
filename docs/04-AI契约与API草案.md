@@ -14,9 +14,16 @@
 - `PATCH /interview-plans/{plan_id}/objectives` 接收 `expected_revision` 与完整的 `{id, enabled, priority}` 列表。仅待确认计划可修改，至少保留一个目标。停用项保存于 `excluded_objectives`，可恢复。服务端重算预算和额度，不触发模型调用。纯题库计划只支持优先级调整，保留全选原题。
 - `candidate_scope` 收窄至目标实际引用。新简历计划的题库目标用 `bank_queue_ids` 冻结至多两道原题，缺省按旧策略读 `question_ids`。引用有效但文本匹配弱时返回 `reference_warnings` 供人工审查。
 
+## 2026-11-25：整场复盘输入与分析复用（已开发，待验收）
+
+- 模型复盘按回答正文保留前 600 字和后 600 字；发生省略时在模型输入中增加 `answer_truncated=true`、`omitted_chars` 和明确标记，不再只保留回答开头。短回答原样进入输入，规则复盘仍只做统计。
+- 每轮新增 `analysis` 输入，取该回答最新一条逐轮分析任务。`ready` 时带入已校验的知识点、观察、原文证据、技术准确性、后续建议与警告；`pending/running/failed` 原样表示状态，无任务为 `missing`，结果缺失或不可解析为 `unavailable`。分析不可用不代表表现好坏。
+- 逐轮分析只作为证据线索，提示词要求结合回答独立复核；中段被省略的原文仍可通过已保存分析的逐字引用进入复盘，未执行的 followup 建议不得写成已发生的追问。
+- 报告 prompt 升级为 `interview_report_prompt.v4`；`interview_report.v1`、报告 API、数据库表和列均不变。已有报告不重写，新生成的报告使用新输入契约。
+
 ## 当前开场阶段契约
 
-`SessionRead.phase` 和 `TurnRead.stage` 可取 `self_introduction`、`project_introduction`、`technical`。新建简历场次从自我介绍开始，题库场次直接为 technical。阶段和开场问答的轮次映射保存在现有 progress JSON，无新增数据库列；旧 JSON 默认 technical。开场沿用现有提交、SSE、revision 和幂等接口。介绍上下文附保存轮次 ID、最多 4000 字符正文及截断标记，只作未核实数据；不替代原回答，也不作为技术目标覆盖证据。实时提示升级为 interview_prompt.v10，项目问题骨架为 interview_outline_prompt.v5，复盘为 interview_report_prompt.v3。Apifox 可重新导入 `/openapi.json` 获取新增读取字段。
+`SessionRead.phase` 和 `TurnRead.stage` 可取 `self_introduction`、`project_introduction`、`technical`。新建简历场次从自我介绍开始，题库场次直接为 technical。阶段和开场问答的轮次映射保存在现有 progress JSON，无新增数据库列；旧 JSON 默认 technical。开场沿用现有提交、SSE、revision 和幂等接口。介绍上下文附保存轮次 ID、最多 4000 字符正文及截断标记，只作未核实数据；不替代原回答，也不作为技术目标覆盖证据。实时提示升级为 interview_prompt.v10，项目问题骨架为 interview_outline_prompt.v5，复盘为 interview_report_prompt.v4。Apifox 可重新导入 `/openapi.json` 获取新增读取字段。
 
 ## 1. 通用模型调用约定
 

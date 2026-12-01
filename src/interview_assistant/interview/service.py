@@ -90,7 +90,6 @@ MAX_TURNS_IN_PROMPT = 3
 OPTION_PLAN_LIMIT = 50
 # 回答短于这个长度视为「没有可追问的内容」（如“不知道”），不追问细节，改问更基础的方面。
 MIN_SUBSTANTIVE_ANSWER = 8
-REPORT_MAX_TOKENS = 2000
 # 决策只输出一小段 JSON，单独限长可以尽早截断跑偏的输出。
 DECISION_MAX_TOKENS = 500
 

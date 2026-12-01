@@ -17,12 +17,13 @@ const transcript = ref<HTMLElement | null>(null)
 const planChoice = ref<HTMLSelectElement | null>(null)
 const answerEditor = ref<HTMLTextAreaElement | null>(null)
 const microphoneActive = ref(false)
+const recordingPreviewActive = ref(false)
 const playback = useQuestionPlayback(() => {
   const question = interview.currentQuestion.value
   const session = interview.session.value
   if (!interview.canAnswer.value || !session || !question?.text.trim()) return null
   return { key: `${session.id}:${question.id}`, text: question.text }
-}, () => microphoneActive.value)
+}, () => microphoneActive.value || recordingPreviewActive.value)
 const now = ref(Date.now())
 const observedAt = ref(Date.now())
 let timer: number | undefined
@@ -325,7 +326,7 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
               <label for="answer-draft">你的回答</label>
               <div class="composer-tools">
                 <button v-if="playback.supported" class="button button-outline button-small question-playback"
-                  type="button" :disabled="!interview.canAnswer.value || microphoneActive" @click="playback.toggle">
+                  type="button" :disabled="!interview.canAnswer.value || microphoneActive || recordingPreviewActive" @click="playback.toggle">
                   {{ playback.state.value === 'idle' ? '朗读本题' : '停止朗读' }}
                 </button>
                 <span>{{ interview.answer.value.length.toLocaleString() }} / 8,000</span>
@@ -337,6 +338,7 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
               :answer="interview.answer.value" :disabled="!interview.canAnswer.value"
               :configured="interview.options.value?.voice_transcription_configured"
               @draft-active="interview.voiceDraftActive.value = $event"
+              @preview-active="recordingPreviewActive = $event"
               @microphone-active="microphoneActive = $event" @apply="useVoiceDraft" />
             <textarea id="answer-draft" ref="answerEditor" v-model="interview.answer.value" :disabled="!interview.canAnswer.value" maxlength="8000" rows="4" :placeholder="answerPlaceholder" @keydown="keySubmit"></textarea>
             <div class="composer-footer"><span>自动保存后生成下一步</span><button class="button button-submit" type="submit" :disabled="!interview.canAnswer.value || !interview.answer.value.trim()"><span>{{ interview.phase.value === 'saving' ? '提交中' : '提交回答' }}</span><span aria-hidden="true">↑</span></button></div>

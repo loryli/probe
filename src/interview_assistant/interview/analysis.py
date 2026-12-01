@@ -38,7 +38,8 @@ logger = logging.getLogger(__name__)
 INPUT_VERSION = "turn_analysis_input.v1"
 PROMPT_VERSION = "turn_analysis_prompt.v1"
 SCHEMA_VERSION = "turn_analysis.v1"
-MAX_OUTPUT_TOKENS = 1200
+# 逐轮分析要输出评分、证据引用和改进建议，1200 会频繁触发 finish_reason=length。
+MAX_OUTPUT_TOKENS = 2400
 PENDING_RETRY_AFTER_SEC = 15
 
 SYSTEM_PROMPT = """你是技术面试的事后证据分析器，不负责决定下一题。

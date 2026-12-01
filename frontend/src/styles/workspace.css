@@ -176,6 +176,9 @@
 .voice-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .voice-controls .spinner { width: 13px; height: 13px; }
 .voice-recording-time { color: var(--danger); font-variant-numeric: tabular-nums; font-weight: 600; }
+.voice-wait-time { font-variant-numeric: tabular-nums; }
+.voice-preview { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; }
+.voice-preview audio { width: min(100%, 320px); height: 40px; }
 .voice-draft {
   margin-top: 10px;
   padding: 12px 14px;
@@ -185,7 +188,13 @@
   box-shadow: var(--shadow-xs);
 }
 .voice-draft strong { color: var(--ink); font-size: 13px; }
-.voice-draft p { margin: 6px 0 10px; max-height: 7em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.voice-draft-label { display: grid; gap: 8px; }
+.voice-draft-label textarea { width: 100%; min-height: 110px; max-height: 300px; resize: vertical; line-height: 1.7; }
+.voice-draft-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin: 8px 0 10px; font-size: 12px; }
+@media (pointer: coarse) {
+  .voice-controls button { min-height: 44px; }
+  .voice-draft-label textarea { font-size: 16px; }
+}
 
 .analysis-page-error button,
 .analysis-failed button {

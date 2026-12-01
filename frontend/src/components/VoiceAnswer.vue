@@ -9,7 +9,12 @@ const props = defineProps<{
   disabled: boolean
   configured?: boolean
 }>()
-const emit = defineEmits<{ apply: [text: string]; 'microphone-active': [active: boolean]; 'draft-active': [active: boolean] }>()
+const emit = defineEmits<{
+  apply: [text: string]
+  'microphone-active': [active: boolean]
+  'draft-active': [active: boolean]
+  'preview-active': [active: boolean]
+}>()
 
 type Transcription = {
   request_id: string
@@ -27,6 +32,13 @@ const seconds = ref(0)
 const candidate = ref('')
 const notice = ref('')
 const canResend = ref(false)
+const secureContext = window.isSecureContext
+const recordingUrl = ref('')
+const previewError = ref('')
+const audioPreview = ref<HTMLAudioElement | null>(null)
+const processingSeconds = ref(0)
+const completedSeconds = ref<number | null>(null)
+const hasCandidate = computed(() => Boolean(candidate.value.trim()))
 const supported = Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder
   && window.OfflineAudioContext)
 const answerWithCandidate = computed(() => props.answer.trim()
@@ -45,10 +57,59 @@ let recorder: MediaRecorder | null = null
 let stream: MediaStream | null = null
 let recordingTimer: number | undefined
 let pollTimer: number | undefined
+let processingTimer: number | undefined
+let processingStarted: number | null = null
 let requestId = ''
 let pendingAudio: Blob | null = null
 let generation = 0
 let activeRequest: symbol | null = null
+
+function stopPreview() {
+  audioPreview.value?.pause()
+  emit('preview-active', false)
+}
+
+function previewStarted() {
+  if (props.disabled) stopPreview()
+  else emit('preview-active', true)
+}
+
+function previewFailed() {
+  stopPreview()
+  previewError.value = '当前浏览器无法回听这段录音，仍可核对文字或使用原录音重试。'
+}
+
+function stopPreviewIfHidden() {
+  if (document.hidden) stopPreview()
+}
+
+function retainAudio(audio: Blob | null) {
+  stopPreview()
+  previewError.value = ''
+  if (recordingUrl.value) URL.revokeObjectURL(recordingUrl.value)
+  recordingUrl.value = audio ? URL.createObjectURL(audio) : ''
+  pendingAudio = audio
+}
+
+function beginProcessing() {
+  if (processingStarted !== null) return
+  const started = performance.now()
+  processingStarted = started
+  processingSeconds.value = 0
+  completedSeconds.value = null
+  processingTimer = window.setInterval(() => {
+    processingSeconds.value = Math.floor((performance.now() - started) / 1000)
+  }, 250)
+}
+
+function finishProcessing(completed = false) {
+  if (completed && processingStarted !== null) {
+    completedSeconds.value = Math.max(0.1, Math.round((performance.now() - processingStarted) / 100) / 10)
+  }
+  window.clearInterval(processingTimer)
+  processingTimer = undefined
+  processingStarted = null
+}
 
 function remember(id: string) {
   try {
@@ -71,10 +132,12 @@ function reset(forget = true) {
   activeRequest = null
   releaseRecording()
   window.clearTimeout(pollTimer)
+  finishProcessing()
   if (forget && requestId) remember('')
   requestId = ''
-  pendingAudio = null
+  retainAudio(null)
   candidate.value = ''
+  completedSeconds.value = null
   notice.value = ''
   canResend.value = false
   phase.value = 'idle'
@@ -120,11 +183,12 @@ function applyResult(job: Transcription, id: string, token: number) {
     notice.value = '正在转写，回答尚未提交。'
     pollTimer = window.setTimeout(() => void readStatus(), 1_500)
   } else if (job.status === 'ready' && job.transcript) {
-    pendingAudio = null
+    finishProcessing(true)
     candidate.value = job.transcript
-    notice.value = '转写完成，使用后可以在回答框里修改。'
+    notice.value = '转写完成，请核对技术名词和数字；使用后仍需提交回答。'
     phase.value = 'review'
   } else if (pendingAudio && (job.status === 'failed' || job.status === 'expired')) {
+    finishProcessing()
     phase.value = 'failed'
     notice.value = `${job.error_message || '转写未完成。'} 本页已保留原录音。`
   } else {
@@ -140,6 +204,8 @@ async function readStatus() {
   const request = Symbol()
   activeRequest = request
   const token = generation
+  stopPreview()
+  beginProcessing()
   phase.value = 'waiting'
   try {
     applyResult(await apiRequest<Transcription>(`${base}/${id}`, undefined, 8_000), id, token)
@@ -152,6 +218,7 @@ async function readStatus() {
       return
     }
     canResend.value = missing
+    finishProcessing()
     phase.value = 'unknown'
     notice.value = missing ? '服务器还没有收到这段录音，可以按原请求重新上传。'
       : '暂时读不到转写状态，可以再读取一次或继续打字。'
@@ -167,6 +234,8 @@ async function upload() {
   const request = Symbol()
   activeRequest = request
   const token = generation
+  stopPreview()
+  beginProcessing()
   phase.value = 'waiting'
   canResend.value = false
   notice.value = '正在上传录音，回答尚未提交。'
@@ -178,6 +247,7 @@ async function upload() {
     applyResult(job, id, token)
   } catch (error) {
     if (token !== generation) return
+    finishProcessing()
     if (error instanceof RequestError && (error.status === 0 || error.status >= 500)
       && error.code !== 'transcription_not_configured') {
       phase.value = 'unknown'
@@ -204,15 +274,17 @@ function retryAudio() {
 }
 
 async function prepare(audio: Blob, token: number) {
+  beginProcessing()
   phase.value = 'preparing'
   notice.value = '正在准备录音…'
   try {
     const wav = await encodeWav(audio)
     if (token !== generation) return
-    pendingAudio = wav
+    retainAudio(wav)
     requestId = crypto.randomUUID()
     remember(requestId)
     if (props.disabled) {
+      finishProcessing()
       phase.value = 'unknown'
       canResend.value = true
       notice.value = '录音已保留，恢复作答后可上传转写。'
@@ -284,7 +356,7 @@ async function startRecording() {
 }
 
 function useCandidate() {
-  if (props.disabled || !candidate.value || answerWithCandidate.value.length > 8_000) return
+  if (props.disabled || !hasCandidate.value || answerWithCandidate.value.length > 8_000) return
   emit('apply', answerWithCandidate.value)
   reset()
 }
@@ -292,6 +364,7 @@ function useCandidate() {
 function releaseOnExit() { reset(false) }
 watch(() => props.disabled, (disabled) => {
   if (disabled) {
+    stopPreview()
     if (phase.value === 'recording') stopRecording()
     else if (phase.value === 'permission') reset()
   } else if (requestId && phase.value === 'waiting') {
@@ -300,6 +373,7 @@ watch(() => props.disabled, (disabled) => {
 }, { flush: 'sync' })
 onMounted(() => {
   window.addEventListener('pagehide', releaseOnExit)
+  document.addEventListener('visibilitychange', stopPreviewIfHidden)
   try {
     const saved = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null') as { id: string; turn: string } | null
     if (saved?.turn === props.turnId && typeof saved.id === 'string') {
@@ -311,6 +385,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('pagehide', releaseOnExit)
+  document.removeEventListener('visibilitychange', stopPreviewIfHidden)
   releaseOnExit()
 })
 </script>
@@ -324,6 +399,7 @@ onBeforeUnmount(() => {
         @click="stopRecording">停止并转写</button>
       <span v-if="phase === 'recording'" class="voice-recording-time">{{ clock }} / 3:00</span>
       <span v-if="busy" class="spinner" aria-hidden="true"></span>
+      <span v-if="phase === 'preparing' || phase === 'waiting'" class="voice-wait-time">已等待 {{ processingSeconds }} 秒</span>
       <button v-if="phase === 'unknown' && !canResend" class="button button-outline button-small"
         type="button" :disabled="disabled" @click="readStatus">读取转写状态</button>
       <button v-if="phase === 'unknown' && canResend" class="button button-outline button-small"
@@ -332,20 +408,33 @@ onBeforeUnmount(() => {
         type="button" :disabled="disabled" @click="retryAudio">用原录音重试</button>
       <button v-if="phase !== 'idle' && phase !== 'review'" class="text-action" type="button"
         @click="reset()">{{ phase === 'recording' ? '取消录音' : '取消并继续打字' }}</button>
-      <span v-if="phase === 'idle' && !notice">{{ !supported ? '当前页面无法录音，可继续打字。'
+      <span v-if="phase === 'idle' && !notice">{{ !supported ? (secureContext ? '当前浏览器不支持录音，可继续打字。' : '录音需要 HTTPS 或本机 localhost，请使用安全地址打开。')
         : configured === undefined ? '正在确认语音功能是否可用。'
         : configured ? '停止录音后将发送到配置的百炼语音服务。' : '语音转写未启用，可继续打字。' }}</span>
       <span v-if="notice" role="status">{{ notice }}</span>
     </div>
+    <div v-if="recordingUrl && ['review', 'failed', 'unknown'].includes(phase)" class="voice-preview">
+      <span>回听本段录音</span>
+      <audio v-if="!disabled" ref="audioPreview" :src="recordingUrl" controls preload="metadata"
+        aria-label="本段录音回听" @play="previewStarted" @pause="emit('preview-active', false)"
+        @ended="emit('preview-active', false)" @error="previewFailed" />
+      <span v-else>恢复作答后可以回听。</span>
+      <span v-if="previewError" role="status">{{ previewError }}</span>
+    </div>
     <div v-if="phase === 'review'" class="voice-draft">
-      <strong>转写草稿</strong>
-      <p>{{ candidate }}</p>
+      <label class="voice-draft-label">
+        <strong>核对转写草稿</strong>
+        <textarea v-model="candidate" :disabled="disabled" maxlength="8000" rows="5"
+          aria-label="转写草稿，可修改后使用" />
+      </label>
+      <div class="voice-draft-meta"><span>尚未写入面试回答</span><span v-if="completedSeconds !== null">本次处理 {{ completedSeconds }} 秒</span></div>
       <div class="voice-controls">
         <button class="button button-primary button-small" type="button"
-          :disabled="disabled || answerWithCandidate.length > 8_000" @click="useCandidate">
+          :disabled="disabled || !hasCandidate || answerWithCandidate.length > 8_000" @click="useCandidate">
           {{ answer.trim() ? '追加到回答' : '使用这段转写' }}
         </button>
         <button class="text-action" type="button" @click="reset()">丢弃此段</button>
+        <span v-if="!hasCandidate" role="status">草稿为空，请补充文字或丢弃后重录。</span>
         <span v-if="answerWithCandidate.length > 8_000" role="status">合并后超过 8,000 字，请先缩短已有回答。</span>
       </div>
     </div>

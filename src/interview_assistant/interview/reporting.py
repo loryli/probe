@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
+from pydantic import ValidationError
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,7 +21,9 @@ from interview_assistant.ai.qwen import ModelError, QwenModel, configuration_sta
 from interview_assistant.config import Settings
 from interview_assistant.database import Database, utc_now
 from interview_assistant.interview import rules, variety
+from interview_assistant.interview.evidence import coverage_complete, evidence_ledger
 from interview_assistant.interview.models import (
+    InterviewAnalysisJob,
     InterviewReport,
     InterviewSession,
     InterviewTurn,
@@ -63,6 +66,7 @@ from interview_assistant.interview.schemas import (
     SessionProgress,
     SessionRead,
     SessionSummary,
+    TurnAnalysisDraft,
     TurnDecision,
     TurnRead,
 )
@@ -84,6 +88,13 @@ if TYPE_CHECKING:
     from interview_assistant.interview.service import InterviewService
 
 logger = logging.getLogger(__name__)
+
+# 复盘要一次输出逐目标评价、证据轮次与改进建议，单独给足输出额度。
+REPORT_MAX_TOKENS = 2000
+REPORT_ANSWER_HEAD_CHARS = 600
+REPORT_ANSWER_TAIL_CHARS = 600
+REPORT_ANALYSIS_TEXT_CHARS = 300
+
 
 class ReportService:
     def __init__(self, owner: "InterviewService") -> None:
@@ -137,9 +148,19 @@ class ReportService:
             runtime = PlanRuntime.model_validate(row.runtime_json)
             progress = SessionProgress.model_validate(row.progress_json)
             turns = await self.owner.turns(session_id)
+            analysis_result = await self.owner.session.scalars(
+                select(InterviewAnalysisJob)
+                .where(InterviewAnalysisJob.session_id == session_id)
+                .order_by(InterviewAnalysisJob.created_at.desc(), InterviewAnalysisJob.id.desc())
+            )
+            analysis_jobs = list(analysis_result)
             elapsed_sec = self.owner.elapsed(row, progress)
-            rounds = self._report_rounds(turns, include_decisions=runtime.resume_id is not None)
-            stats = self._report_stats(progress, turns, elapsed_sec)
+            rounds = self._report_rounds(
+                turns,
+                include_decisions=runtime.resume_id is not None,
+                analysis_jobs=analysis_jobs,
+            )
+            stats = self._report_stats(runtime, progress, turns, elapsed_sec)
             mode = row.mode
 
         report_source = "rule"
@@ -270,23 +291,42 @@ class ReportService:
     @staticmethod
     def _report_rounds(
         turns: list[InterviewTurn], *, include_decisions: bool = True,
+        analysis_jobs: list[InterviewAnalysisJob] | None = None,
     ) -> list[dict[str, object]]:
         """问答成对压缩；纯题库的原题推进标记不作为技术评价依据。"""
         question_by_id = {
             item.id: item for item in turns if item.role == "interviewer"
         }
+        analysis_by_turn: dict[str, InterviewAnalysisJob] = {}
+        for job in analysis_jobs or []:
+            analysis_by_turn.setdefault(job.turn_id, job)
         rounds: list[dict[str, object]] = []
         for item in turns:
             if item.role != "candidate" or item.answers_turn_id is None:
                 continue
             question = question_by_id.get(item.answers_turn_id)
             decision = (item.decision_json or {}) if include_decisions else {}
+            answer = plain_text(item.text)
+            answer_truncated = len(answer) > REPORT_ANSWER_HEAD_CHARS + REPORT_ANSWER_TAIL_CHARS
+            omitted_chars = max(
+                0, len(answer) - REPORT_ANSWER_HEAD_CHARS - REPORT_ANSWER_TAIL_CHARS,
+            )
+            if answer_truncated:
+                answer = (
+                    f"{answer[:REPORT_ANSWER_HEAD_CHARS]}\n\n"
+                    f"[中间省略 {omitted_chars} 字，以下保留回答后半段]\n\n"
+                    f"{answer[-REPORT_ANSWER_TAIL_CHARS:]}"
+                )
             rounds.append({
                 "sequence": item.sequence,
+                "turn_id": item.id,
                 "objective_id": item.objective_id,
                 "is_followup": bool(question is not None and question.is_followup),
                 "question": plain_text(question.text)[:200] if question else "",
-                "answer": plain_text(item.text)[:600],
+                "answer": answer,
+                "answer_truncated": answer_truncated,
+                "omitted_chars": omitted_chars,
+                "analysis": ReportService._report_analysis(analysis_by_turn.get(item.id)),
                 "decision": {
                     "objective_status": decision.get("objective_status", ""),
                     "observation": (decision.get("observation") or "")[:120],
@@ -297,8 +337,32 @@ class ReportService:
         return rounds
 
     @staticmethod
+    def _report_analysis(job: InterviewAnalysisJob | None) -> dict[str, object]:
+        if job is None:
+            return {"status": "missing"}
+        if job.status != "ready":
+            return {"status": job.status}
+        if not isinstance(job.result_json, dict):
+            return {"status": "unavailable"}
+        try:
+            result = TurnAnalysisDraft.model_validate(job.result_json)
+        except ValidationError:
+            return {"status": "unavailable"}
+        analysis = result.model_dump(mode="json", exclude={"turn_id"})
+        analysis["followup_suggestions"] = [
+            item[:REPORT_ANALYSIS_TEXT_CHARS]
+            for item in result.followup_suggestions
+        ]
+        analysis["warnings"] = [
+            item[:REPORT_ANALYSIS_TEXT_CHARS]
+            for item in result.warnings
+        ]
+        return {"status": "ready", "result": analysis}
+
+    @staticmethod
     def _report_stats(
-        progress: SessionProgress, turns: list[InterviewTurn], elapsed_sec: int,
+        runtime: PlanRuntime, progress: SessionProgress,
+        turns: list[InterviewTurn], elapsed_sec: int,
     ) -> dict[str, int]:
         answers = [item for item in turns if item.role == "candidate"]
         questions = [item for item in turns if item.role == "interviewer"]
@@ -309,8 +373,15 @@ class ReportService:
                 1 for item in questions if item.is_followup
             ),
             "objective_total": len(progress.objectives),
+            # 达标按证据账本判定：运行时 covered 只表示问题问完，
+            # 直接计数会让统计与复盘正文（按缺口评定）自相矛盾。
             "objective_covered": sum(
-                1 for item in progress.objectives if item.status == "covered"
+                1 for item in runtime.objectives
+                if (
+                    coverage_complete(item, evidence_ledger(item, turns))
+                    if item.probe_points
+                    else progress.state(item.id).status == "covered"
+                )
             ),
             "elapsed_sec": elapsed_sec,
             "input_tokens": sum(item.input_tokens or 0 for item in turns),

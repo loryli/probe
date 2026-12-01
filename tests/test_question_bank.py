@@ -288,6 +288,11 @@ def test_migration_round_trip_and_model_consistency(bank):
             "interview_session",
             "interview_turn",
             "interview_report",
+            "interview_analysis_job",
+            "interview_execution",
+            "interview_transcription",
+            "memory_evidence",
+            "session_observation",
         }
 
 
