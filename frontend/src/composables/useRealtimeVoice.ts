@@ -1,12 +1,15 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createPcmCapture } from '../audio/pcmCapture'
 import type { PcmCapture } from '../audio/pcmCapture'
+import { voiceApi } from '../api/voice'
+import type { VoiceDraft } from '../api/voice'
 
 type Phase = 'idle' | 'permission' | 'connecting' | 'recording' | 'finishing' | 'review' | 'interrupted'
 type Segment = { preview: string; final?: string }
 type VoiceEvent = {
   v: number; type: string; connection_id: string; turn_id: string; attempt_id: string
   segment_id?: string; segment_order?: string[]; text?: string; message?: string; reason?: string
+  draft?: VoiceDraft
 }
 
 export function useRealtimeVoice(
@@ -20,6 +23,12 @@ export function useRealtimeVoice(
   const level = ref(0)
   const segments = ref<Record<string, Segment>>({})
   const order = ref<string[]>([])
+  const recoverable = ref<VoiceDraft[]>([])
+  const recoveryBusy = ref(false)
+  const recoveryNotice = ref('')
+  const handledAttempts = new Set<string>()
+  let disposed = false
+  let recoveryGeneration = 0
   const supported = Boolean(window.isSecureContext && navigator.mediaDevices?.getUserMedia
     && window.AudioContext && window.AudioWorkletNode && window.WebSocket)
   const liveText = computed(() => order.value.map((id) => {
@@ -49,6 +58,90 @@ export function useRealtimeVoice(
 
   function finalText() {
     return order.value.map((id) => segments.value[id]?.final ?? '').filter(Boolean).join('\n')
+  }
+
+  async function loadDrafts() {
+    const token = ++recoveryGeneration
+    const current = target()
+    recoveryBusy.value = true
+    recoveryNotice.value = ''
+    try {
+      const result = await voiceApi.list(current.sessionId, current.turnId)
+      if (disposed || token !== recoveryGeneration || current.turnId !== target().turnId) return
+      recoverable.value = result.items.filter((item) => !handledAttempts.has(item.attempt_id))
+      if (!recoverable.value.length) recoveryNotice.value = '没有可恢复的定稿。人工修改和未定稿字幕不在恢复范围内。'
+    } catch (error) {
+      if (!disposed && token === recoveryGeneration) recoveryNotice.value = error instanceof Error
+        ? error.message : '读取语音草稿失败，可以手动重新读取。'
+    } finally {
+      if (!disposed && token === recoveryGeneration) recoveryBusy.value = false
+    }
+  }
+
+  function installDraft(draft: VoiceDraft) {
+    if (!draft.is_current || draft.turn_id !== target().turnId
+      || ['expired', 'cancelled'].includes(draft.status)) {
+      recoveryNotice.value = '草稿已过期、已丢弃或不属于当前题，未载入文字。'
+      return false
+    }
+    if (['capturing', 'finalizing'].includes(draft.status)) {
+      recoveryNotice.value = '原录音仍在运行，请先在原页面停止，再读取定稿。'
+      return false
+    }
+    attemptId = draft.attempt_id
+    segments.value = Object.fromEntries(draft.segments.map((item) => [item.segment_id, {
+      preview: '', final: item.text,
+    }]))
+    order.value = draft.segments.map((item) => item.segment_id)
+    candidate.value = draft.transcript
+    phase.value = draft.status === 'ready' ? 'review' : 'interrupted'
+    notice.value = draft.status === 'ready'
+      ? '已恢复服务端定稿，请核对后使用。人工修改不会从服务器恢复，回答尚未提交。'
+      : '录音已中断，仅恢复成功保存的定稿；尾句可能缺失，请核对或补录。'
+    return true
+  }
+
+  async function restoreDraft(id: string) {
+    if (phase.value !== 'idle' || recoveryBusy.value) return
+    const token = ++recoveryGeneration
+    const current = target()
+    recoveryBusy.value = true
+    try {
+      const draft = await voiceApi.get(current.sessionId, id)
+      if (disposed || token !== recoveryGeneration || phase.value !== 'idle') return
+      installDraft(draft)
+    } catch (error) {
+      if (!disposed && token === recoveryGeneration) recoveryNotice.value = error instanceof Error
+        ? error.message : '读取语音定稿失败。'
+    } finally {
+      if (!disposed && token === recoveryGeneration) recoveryBusy.value = false
+    }
+  }
+
+  async function discardDraft(id = attemptId) {
+    const current = target()
+    // 先释放麦克风，数据库失败也不继续录音；失败时保留可重新读取的入口。
+    if (id === attemptId) reset()
+    recoveryBusy.value = true
+    try {
+      await voiceApi.discard(current.sessionId, id)
+      if (disposed) return
+      handledAttempts.add(id)
+      recoverable.value = recoverable.value.filter((item) => item.attempt_id !== id)
+      recoveryNotice.value = '已丢弃这次识别的服务端定稿。'
+    } catch (error) {
+      if (!disposed) recoveryNotice.value = error instanceof Error
+        ? `本页已停止；服务端丢弃结果尚未确认。${error.message}` : '服务端丢弃未确认，请重新读取。'
+    } finally {
+      if (!disposed) recoveryBusy.value = false
+    }
+  }
+
+  function applied() {
+    if (attemptId) handledAttempts.add(attemptId)
+    recoverable.value = recoverable.value.filter((item) => item.attempt_id !== attemptId)
+    reset()
+    notice.value = '文字已放入回答框，仍需提交回答。可继续录制下一段并明确追加；原始定稿保留至到期。'
   }
 
   function command(type: string, fields: Record<string, unknown> = {}) {
@@ -144,7 +237,7 @@ export function useRealtimeVoice(
   }
 
   async function start() {
-    if (!supported || disabled() || phase.value !== 'idle') return
+    if (!supported || disabled() || phase.value !== 'idle' || recoveryBusy.value) return
     const token = ++generation
     phase.value = 'permission'
     notice.value = '等待麦克风权限…'
@@ -196,7 +289,12 @@ export function useRealtimeVoice(
             return
           }
           if (message.attempt_id !== attemptId) return
-          if (message.type === 'input.ready') {
+          if (message.type === 'input.restored' && message.draft) {
+            generation++
+            release()
+            phase.value = 'idle'
+            installDraft(message.draft)
+          } else if (message.type === 'input.ready') {
             window.clearTimeout(connectTimer)
             rejectReady = null
             resolve()
@@ -265,10 +363,13 @@ export function useRealtimeVoice(
     if (value) interrupt('作答状态已变化，录音已停止；已定稿文字保留在本页。')
   }, { flush: 'sync' })
   onMounted(() => {
+    void loadDrafts()
     document.addEventListener('visibilitychange', stopWhenHidden)
     window.addEventListener('pagehide', pageExit)
   })
   onBeforeUnmount(() => {
+    disposed = true
+    recoveryGeneration++
     document.removeEventListener('visibilitychange', stopWhenHidden)
     window.removeEventListener('pagehide', pageExit)
     reset()
@@ -277,5 +378,6 @@ export function useRealtimeVoice(
   return {
     phase, candidate, notice, seconds, level, supported, liveText, unfinished,
     active, microphoneActive, draftActive, start, finish, reset,
+    recoverable, recoveryBusy, recoveryNotice, loadDrafts, restoreDraft, discardDraft, applied,
   }
 }

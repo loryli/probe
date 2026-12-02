@@ -1,8 +1,8 @@
 # 实时语音面试 Architecture
 
-日期：2026-12-01。设计代码基线：`7889db5`。状态：目标架构；2026-12-02 Step 01 已交付实时识别代码，待用户验收。持久化草稿、TTS 与连续问答仍未实现，实际进度见 [Stepmap](STEPMAP.md)。
+日期：2026-12-01。设计代码基线：`7889db5`。状态：目标架构；2026-12-02 Step 01–02 已交付实时识别和定稿持久化、同题恢复代码，待迁移与用户验收。TTS 与连续问答未实现，实际进度见 [Stepmap](STEPMAP.md)。
 
-关联：[技术选型](RESEARCH_AND_SELECTION.md)、[产品 PRD](PRD.md)。本文总体描述目标契约；当前已实现 WS 的 input / transcript / segment 与心跳子集，以及 input.status 重放状态事件。草稿 GET、持久化表、playback 系列、TTS 配置和完整恢复策略仍为后续设计，不能据此假定已可调用；新增表时再交付迁移。
+关联：[技术选型](RESEARCH_AND_SELECTION.md)、[产品 PRD](PRD.md)。本文总体描述目标契约；当前已实现 WS 的 input / transcript / segment、心跳、input.status 与 input.restored，以及持久化表和草稿列表 / GET / DELETE。playback 系列、TTS 配置、定时清理和完整异常恢复仍为后续设计。新增表迁移已交付，未实际执行。
 
 ## 1. 约束与架构决策
 
@@ -175,6 +175,7 @@ S1 在 finalized 后进入人工核对再提交。S2 的“我答完了”预先
 | --- | --- | --- |
 | 客户端 → 服务端 | `input.start` | 客户端生成 attempt_id；请求开始一次采集，不提交回答 |
 | 服务端 → 客户端 | `input.ready` | 上游配置已确认，之后才发送音频 |
+| 服务端 → 客户端 | `input.restored` | 重放已有 attempt，返回 draft 对象后关闭连接；不调用供应商，客户端不发送音频 |
 | 客户端 → 服务端 | `input.audio` | attempt_id、递增 seq、PCM Base64；服务端验证解码大小和顺序 |
 | 服务端 → 客户端 | `input.received` | 累计已接收 seq，合并发送用于排查与 finish 核对；不是供应商确认 |
 | 服务端 → 客户端 | `input.speech_started` / `input.speech_stopped` | 当前 attempt 的语音活动，供字幕和自动答完控制；不是一轮回答的完成事件 |
@@ -193,7 +194,7 @@ S1 在 finalized 后进入人工核对再提交。S2 的“我答完了”预先
 
 供应商 item 在创建 / 提交时确定段顺序，结合 previous_item_id 排序，不能按“最终识别先返回哪段”排序。每段预览 revision 递增，重复 final 不追加；所有已知段完成且收到 session.finished 后才给出完整 finalized。任一段失败则保留成功段并标记不完整。
 
-建议新增只读 `GET /interviews/{session_id}/voice-drafts/{attempt_id}`，返回已定稿段、状态、错误和 expires_at；不触发重连、识别或答案提交。过期 / 外场次 attempt 不可读取正文。WebSocket 协议不自动出现在 OpenAPI，实施时以本文及代码事件模型维护；只读 HTTP 接口按原约定导入 Apifox。
+Step 02 已新增只读 `GET /interviews/{session_id}/voice-drafts/{attempt_id}`，返回已定稿段、状态、错误和 expires_at；同题发现入口为 `GET /interviews/{session_id}/voice-drafts?turn_id=...`，最多返回最近 20 条有效记录。不触发重连、识别或答案提交。外场次 attempt 返回 404；过期、已丢弃或非当前题不返回正文。`DELETE /interviews/{session_id}/voice-drafts/{attempt_id}` 丢弃正文并保留幂等记录，迟到写入不允许复活。WebSocket 不自动出现在 OpenAPI，以本文与代码维护；HTTP 定义按原约定重新导入 Apifox。
 
 ### 5.3 供应商映射
 
@@ -239,7 +240,7 @@ ASR VAD 只拆分一份回答内的句子。应用结合最近 speech_started / 
 
 开始前短事务创建唯一 id，重复 id 核对归属后只读原任务；音频调用不持有事务。定稿按段短事务条件更新，检查 owner 与有效状态；中间预览留内存，不每 100 ms 写数据库。TTL 建议从尝试创建起 30 分钟，过期清除草稿正文并保留轻量幂等记录到场次删除；定时轻量清理与读取时清理结合，不继续宣称“到期立即消失”却只被动清理。
 
-现有 `InterviewTranscription` 继续管理完整 WAV 的分段任务，不改变其状态、45 秒超时和音频哈希幂等语义。新增表实施时配套 Alembic 迁移，本轮不创建迁移或更改模型。
+现有 `InterviewTranscription` 继续管理完整 WAV 的分段任务，不改变其状态、45 秒超时和音频哈希幂等语义。Step 02 已交付 `InterviewVoiceAttempt` 与 `0016_interview_voice_attempt` 迁移：实际状态为 capturing / finalizing / ready / interrupted / cancelled / expired；有序定稿 JSON 用于拼接 transcript，不重复存两份正文；owner_token 用于条件写入，音频序号校验仍在连接内维护。只读接口将不存在于本进程存活集合的运行 owner 显示为 interrupted，不修改记录或自动调用模型；退出时尽力收束。过期正文目前在后续创建尝试时清理，定时清理与启动统一收束留在 Step 03，不能宣称已实现到期立即物理清除。
 
 进程启动后将没有本进程存活 owner 的遗留运行尝试收束为 interrupted，保留定稿；应用 lifespan 退出时同样取消连接并尽力收束。此恢复策略依赖单 worker，扩为多进程前必须重新设计 owner 存活判断，不能直接沿用“本进程找不到就失效”。
 
@@ -330,4 +331,4 @@ ASR 只在确实聆听时存在，思考长停顿可主动停止并显式继续�
 
 每批同时交付前端和后端；只在实际需要时增加模块和迁移。回退通过关闭新语音入口，恢复原分段录音 / 浏览器手动朗读 / 文字；不能删除已保存的语音定稿或历史回答，不能让旧接口依赖新开关。
 
-建议后续验收围绕段替换与去重、尾句完整、断线与收费边界、SSE 回读、暂停 revision、旧连接失效、播放取消、180 秒补录、手机前台恢复。2026-12-02 已交付 Step 01 代码，当前只有进程内尝试标识与本页字幕，未实现本文的持久化恢复。没有运行测试 / 构建 / 浏览器验证，也未操作线上服务器。
+建议后续验收围绕段替换与去重、尾句完整、断线与收费边界、SSE 回读、暂停 revision、旧连接失效、播放取消、180 秒补录、手机前台恢复。2026-12-02 已交付 Step 01–02，持久化与恢复范围以本文件 7.1 的实际实现说明为准。人工编辑和实时音频不持久化，自动播报 / 开麦 / 提交未实现。没有运行测试 / 构建 / 浏览器验证或迁移，也未操作线上服务器。

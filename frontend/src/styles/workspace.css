@@ -317,3 +317,6 @@
 }
 .memory-actions button:hover:not(:disabled) { background: var(--surface-rail); border-color: #b7c2b2; }
 .memory-actions button:disabled { color: var(--muted-light); background: transparent; border-color: var(--line); cursor: default; }
+.realtime-recovery { margin-block: 0.75rem; }
+.realtime-draft-list { list-style: none; margin: 0.5rem 0; padding: 0; max-height: 12rem; overflow-y: auto; }
+.realtime-draft-list li { padding-block: 0.5rem; border-bottom: 1px solid var(--border, #e8e2d9); overflow-wrap: anywhere; }

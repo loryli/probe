@@ -26,11 +26,14 @@ function useDraft() {
   if (voice.phase.value === 'interrupted'
     && !window.confirm('识别中断，文字可能不完整。使用当前已定稿文字到回答框，之后手工核对？')) return
   emit('apply', merged.value)
-  voice.reset()
+  voice.applied()
 }
 function discard() {
-  if (voice.draftActive.value && !window.confirm('停止识别并丢弃本页实时语音草稿？')) return
-  voice.reset()
+  if (voice.draftActive.value && !window.confirm('停止识别并丢弃这次识别的本页文字与服务端定稿？回答框中的文字不受影响。')) return
+  void voice.discardDraft()
+}
+function discardSaved(id: string) {
+  if (window.confirm('丢弃这份服务端语音定稿？回答框中的文字不受影响。')) void voice.discardDraft(id)
 }
 </script>
 
@@ -38,17 +41,38 @@ function discard() {
   <section class="realtime-voice" aria-label="实时语音字幕">
     <div class="voice-controls">
       <button v-if="voice.phase.value === 'idle'" class="button button-outline button-small"
-        type="button" :disabled="disabled || !voice.supported" @click="voice.start">开始实时识别</button>
+        type="button" :disabled="disabled || !voice.supported || voice.recoveryBusy.value" @click="voice.start">{{ answer.trim() ? '补录一段' : '开始实时识别' }}</button>
       <button v-if="voice.phase.value === 'recording'" class="button button-primary button-small"
         type="button" @click="voice.finish()">我答完了，核对文字</button>
       <span v-if="voice.phase.value === 'recording'" class="voice-recording-time">{{ clock }} / 3:00</span>
       <meter v-if="voice.phase.value === 'recording'" min="0" max="1" :value="voice.level.value" aria-label="麦克风输入音量"></meter>
       <span v-if="voice.active.value && voice.phase.value !== 'recording'" class="spinner" aria-hidden="true"></span>
-      <button v-if="voice.draftActive.value" class="text-action" type="button" @click="discard">取消并丢弃</button>
+      <button v-if="voice.draftActive.value" class="text-action" type="button" :disabled="voice.recoveryBusy.value" @click="discard">取消并丢弃</button>
     </div>
     <p class="realtime-notice" role="status">{{ voice.notice.value || (!voice.supported
       ? '实时字幕需要安全地址和支持 AudioWorklet 的浏览器，可继续用分段录音或打字。'
-      : '边说边显示字幕。音频发送到已配置的百炼服务；本批草稿仅保留在当前页面，刷新会丢失。') }}</p>
+      : '音频发送到已配置的百炼服务；成功保存的定稿保留 30 分钟。刷新可恢复定稿，人工修改、录音和未定稿字幕无法恢复。') }}</p>
+    <div class="realtime-recovery">
+      <div class="voice-controls">
+        <button class="text-action" type="button" :disabled="voice.active.value || voice.recoveryBusy.value"
+          @click="voice.loadDrafts">{{ voice.recoveryBusy.value ? '读取草稿中…' : '读取同题已保存定稿' }}</button>
+        <span>读取不调用模型，不开麦，不提交回答。</span>
+      </div>
+      <p v-if="voice.recoveryNotice.value" class="realtime-notice" role="status">{{ voice.recoveryNotice.value }}</p>
+      <ul v-if="voice.recoverable.value.length" class="realtime-draft-list" aria-label="同题语音定稿">
+        <li v-for="draft in voice.recoverable.value" :key="draft.attempt_id">
+          <div><strong>{{ new Date(draft.created_at).toLocaleTimeString('zh-CN') }}</strong>
+            · {{ draft.status === 'ready' ? '完整定稿' : ['capturing', 'finalizing'].includes(draft.status) ? '原录音运行中' : '中断定稿' }}
+            · {{ draft.transcript.length }} 字 · {{ new Date(draft.expires_at).toLocaleTimeString('zh-CN') }} 到期</div>
+          <div class="voice-controls">
+            <button class="text-action" type="button"
+              :disabled="voice.phase.value !== 'idle' || voice.recoveryBusy.value" @click="voice.restoreDraft(draft.attempt_id)">载入核对</button>
+            <button class="text-action" type="button" :disabled="voice.active.value || voice.recoveryBusy.value"
+              @click="discardSaved(draft.attempt_id)">丢弃</button>
+          </div>
+        </li>
+      </ul>
+    </div>
     <pre v-if="voice.active.value && voice.liveText.value" class="realtime-transcript" aria-label="实时字幕预览">{{ voice.liveText.value }}</pre>
     <template v-if="voice.phase.value === 'review' || voice.phase.value === 'interrupted'">
       <label :for="`live-draft-${turnId}`">{{ voice.phase.value === 'interrupted' ? '已定稿文字（可能不完整）' : '核对识别文字' }}</label>
@@ -60,7 +84,7 @@ function discard() {
       <p v-if="merged.length > 8000" class="realtime-notice" role="alert">追加后超过 8,000 字，请先整理文字。</p>
       <div class="voice-controls"><button class="button button-outline button-small" type="button"
         :disabled="!canUse" @click="useDraft">{{ answer.trim() ? '追加到回答框' : '使用到回答框' }}</button>
-        <span>使用后仍需提交；原有回答不会自动覆盖。</span></div>
+        <span>使用后仍需提交；需要补录时，先使用这段文字，再开始下一段。</span></div>
     </template>
   </section>
 </template>

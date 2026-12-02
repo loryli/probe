@@ -1,6 +1,6 @@
 # 真实模拟面试：语音模块 PRD
 
-日期：2026-12-01。状态：目标产品设计；2026-12-02 已交付 Step 01 实时字幕代码，待用户验收，其余目标未全部实现。技术依据见[技术调研与选型](RESEARCH_AND_SELECTION.md)，落地边界见[Architecture](ARCHITECTURE.md)，实际进度与当前限制见 [Stepmap](STEPMAP.md)。
+日期：2026-12-01。状态：目标产品设计；2026-12-02 已交付 Step 01–02 实时字幕、定稿持久化及同题恢复代码，待迁移与用户验收，其余目标未全部实现。技术依据见[技术调研与选型](RESEARCH_AND_SELECTION.md)，落地边界见[Architecture](ARCHITECTURE.md)，实际进度与当前限制见 [Stepmap](STEPMAP.md)。
 
 ## 1. 产品目标与决策状态
 

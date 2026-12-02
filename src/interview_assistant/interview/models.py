@@ -166,6 +166,34 @@ class InterviewTranscription(Base):
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
 
 
+class InterviewVoiceAttempt(Base):
+    """实时语音尝试的幂等记录；只保存有序定稿，不保存音频或人工编辑。"""
+
+    __tablename__ = "interview_voice_attempt"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('capturing', 'finalizing', 'ready', 'interrupted', 'cancelled', 'expired')",
+            name="ck_interview_voice_attempt_status",
+        ),
+        Index("ix_interview_voice_attempt_turn", "session_id", "turn_id", "created_at"),
+        Index("ix_interview_voice_attempt_expires", "expires_at"),
+        table_options,
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("interview_session.id", ondelete="CASCADE"),
+    )
+    turn_id: Mapped[str] = mapped_column(String(36))
+    owner_token: Mapped[str] = mapped_column(String(36))
+    status: Mapped[str] = mapped_column(String(16))
+    segments_json: Mapped[list[dict[str, JsonValue]]] = mapped_column(JSON)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+
+
 class InterviewAnalysisJob(Base):
     """逐轮后台分析任务；持久状态让失败与进程重启后都能人工续接。"""
 

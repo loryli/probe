@@ -6,17 +6,21 @@ import binascii
 import hashlib
 import logging
 import time
-from typing import Any, Literal, cast
+from collections.abc import AsyncIterator
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from fastapi import APIRouter, Depends, Request, Response, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+from interview_assistant.api.dependencies import DatabaseDependency
 from interview_assistant.config import Settings
 from interview_assistant.database import Database
+from interview_assistant.interview.errors import InterviewError
 from interview_assistant.interview.models import InterviewSession
+from interview_assistant.interview.voice_drafts import VoiceDraftList, VoiceDraftRead, VoiceDraftStore
 from interview_assistant.interview.voice_providers import RealtimeASR, VoiceFailure, connect_asr
 
 router = APIRouter(prefix="/interviews", tags=["interview-voice"])
@@ -54,10 +58,11 @@ class VoiceCommand(BaseModel):
 
 
 class VoiceRuntime:
-    """有限进程内占用与尝试标识；刷新恢复和持久化在 Step 02 加入。"""
+    """单 worker 占用与存活 owner；持久化唯一键另外防止收费重放。"""
 
     def __init__(self) -> None:
         self.active: set[asyncio.Task[Any]] = set()
+        self.owners: set[str] = set()
         self.attempts: dict[str, float] = {}
 
     def claim(self) -> bool:
@@ -93,6 +98,10 @@ class VoiceConnection:
         self.runtime = runtime
         self.outgoing: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=32)
         self.attempt_id = ""
+        self.owner_token = str(uuid4())
+        self.owns_attempt = False
+        self.close_code = "voice_interrupted"
+        self.drafts = VoiceDraftStore(database, runtime.owners)
         self.provider: RealtimeASR | None = None
         self.started = 0.0
         self.finishing = 0.0
@@ -108,6 +117,7 @@ class VoiceConnection:
         self.first_audio_at = 0.0
         self.first_text_ms: int | None = None
         self.input_lock = asyncio.Lock()
+        self.draft_lock = asyncio.Lock()
 
     def event(self, kind: str, **fields: object) -> dict[str, object]:
         return {
@@ -163,6 +173,7 @@ class VoiceConnection:
                 self.finishing = time.monotonic()
                 assert self.provider is not None
                 await self.require_turn()
+                await self.save_draft("finalizing")
                 await self.provider.send("session.finish")
 
     async def client_loop(self) -> None:
@@ -178,6 +189,7 @@ class VoiceConnection:
             if command.type == "input.start":
                 await self.emit("input.status", status="finalizing" if self.finishing else "capturing")
             elif command.type == "input.cancel":
+                await self.drafts.discard(self.session_id, self.attempt_id)
                 await self.emit("voice.closed", reason="cancelled")
                 return
             elif command.type == "input.finish":
@@ -227,6 +239,18 @@ class VoiceConnection:
             self.order.insert(self.order.index(previous) + 1, item_id)
         return item_id
 
+    async def save_draft(self, status: str | None = None) -> None:
+        # finish 与段定稿可并行；串行取快照并写入，避免旧快照覆写已确认的新段。
+        async with self.draft_lock:
+            segments: list[dict[str, JsonValue]] = [
+                {"segment_id": item, "text": self.segments[item]}
+                for item in self.order if self.segments[item] is not None
+            ]
+            await self.drafts.save(
+                self.attempt_id, self.owner_token, segments,
+                status=status or ("finalizing" if self.finishing else "capturing"),
+            )
+
     async def provider_loop(self) -> None:
         assert self.provider is not None
         while True:
@@ -255,9 +279,15 @@ class VoiceConnection:
                 if text and self.first_text_ms is None and self.first_audio_at:
                     self.first_text_ms = int((time.monotonic() - self.first_audio_at) * 1000)
                 if final:
+                    if self.segments[item_id] is not None:
+                        if self.segments[item_id] != text:
+                            raise VoiceFailure("voice_segment_conflict", "同一语音段的定稿发生冲突，请核对已有文字。")
+                        continue
                     self.segments[item_id] = text
                     if len("\n".join(value or "" for value in self.segments.values())) > MAX_CHARS:
                         raise VoiceFailure("voice_text_limit", "识别文字超出回答上限。")
+                    # 只有数据库成功保存的定稿才向页面确认。
+                    await self.save_draft()
                 elif self.segments[item_id] is not None:
                     continue
                 await self.emit(
@@ -270,6 +300,7 @@ class VoiceConnection:
                 text = "\n".join(self.segments[item] or "" for item in self.order).strip()
                 if not text:
                     raise VoiceFailure("voice_empty", "没有识别到可用文字，可以重录或继续打字。")
+                await self.save_draft("ready")
                 await self.emit("input.finalized", text=text, reason=self.reason)
                 logger.info(
                     "Voice completed; attempt_id=%s audio_bytes=%d elapsed_ms=%d first_text_ms=%s",
@@ -286,7 +317,7 @@ class VoiceConnection:
             if now - self.last_client > 45:
                 raise VoiceFailure("voice_connection_timeout", "语音连接已中断，请核对本页字幕。")
             if self.finishing and now - self.finishing > 5:
-                raise VoiceFailure("voice_finalize_timeout", "尾句识别超时，已定稿文字仍保留在本页。")
+                raise VoiceFailure("voice_finalize_timeout", "尾句识别超时，可读取已保存的定稿后核对或补录。")
             if not self.finishing and now - self.started > 183:
                 await self.finish("limit")
 
@@ -313,6 +344,16 @@ class VoiceConnection:
                 raise VoiceFailure("voice_start_required", "请先明确开始录音。")
             self.attempt_id = str(command.attempt_id)
             await self.require_turn()
+            self.runtime.owners.add(self.owner_token)
+            existing = await self.drafts.create(
+                self.attempt_id, self.session_id, self.turn_id, self.owner_token,
+            )
+            if existing is not None:
+                await self.ws.send_json(self.event(
+                    "input.restored", draft=existing.model_dump(mode="json"),
+                ))
+                return
+            self.owns_attempt = True
             self.runtime.remember(self.attempt_id)
             logger.info("Voice provider starting; attempt_id=%s", self.attempt_id)
             async with connect_asr(self.settings) as provider:
@@ -328,9 +369,12 @@ class VoiceConnection:
                 failure = error
             elif isinstance(error, TimeoutError):
                 failure = VoiceFailure("voice_timeout", "语音连接或收尾超时，请核对字幕后继续。")
+            elif isinstance(error, SQLAlchemyError):
+                failure = VoiceFailure("voice_draft_unavailable", "语音定稿保存失败，请检查数据库及迁移状态；已有定稿可稍后读取。")
             else:
                 failure = VoiceFailure("voice_unavailable", "实时识别中断，可核对字幕或使用分段转写。")
             logger.warning("Voice stopped; attempt_id=%s code=%s", self.attempt_id, failure.code)
+            self.close_code = failure.code
             try:
                 await asyncio.wait_for(self.ws.send_json(self.event(
                     "voice.error", code=failure.code, message=failure.message,
@@ -338,10 +382,56 @@ class VoiceConnection:
             except (RuntimeError, WebSocketDisconnect, OSError, TimeoutError):
                 pass
         finally:
+            if self.owns_attempt:
+                try:
+                    await self.drafts.interrupt(self.attempt_id, self.owner_token, self.close_code)
+                except (SQLAlchemyError, TimeoutError):
+                    logger.warning("Voice draft close failed; attempt_id=%s", self.attempt_id)
+            self.runtime.owners.discard(self.owner_token)
             try:
                 await self.ws.close()
             except (RuntimeError, WebSocketDisconnect, OSError):
                 pass
+
+
+async def get_voice_drafts(request: Request, database: DatabaseDependency) -> AsyncIterator[VoiceDraftStore]:
+    if database is None:
+        raise InterviewError("database_not_configured", "数据库尚未配置。", 503)
+    runtime = cast(VoiceRuntime, request.app.state.voice_runtime)
+    try:
+        yield VoiceDraftStore(database, runtime.owners)
+    except (SQLAlchemyError, TimeoutError):
+        raise InterviewError("voice_draft_unavailable", "语音草稿暂不可用，请检查数据库及迁移状态。", 503) from None
+
+
+DraftDependency = Annotated[VoiceDraftStore, Depends(get_voice_drafts)]
+
+
+@router.get("/{session_id}/voice-drafts", response_model=VoiceDraftList,
+            summary="只读当前题的有效实时语音定稿，不开麦、不调用模型")
+async def list_voice_drafts(
+    session_id: UUID, turn_id: UUID, response: Response, drafts: DraftDependency,
+) -> VoiceDraftList:
+    response.headers["Cache-Control"] = "no-store"
+    return await drafts.list(str(session_id), str(turn_id))
+
+
+@router.get("/{session_id}/voice-drafts/{attempt_id}", response_model=VoiceDraftRead,
+            summary="只读实时语音尝试；过期或非当前题不返回正文")
+async def read_voice_draft(
+    session_id: UUID, attempt_id: UUID, response: Response, drafts: DraftDependency,
+) -> VoiceDraftRead:
+    response.headers["Cache-Control"] = "no-store"
+    return await drafts.get(str(session_id), str(attempt_id))
+
+
+@router.delete("/{session_id}/voice-drafts/{attempt_id}", status_code=204,
+               summary="丢弃实时语音草稿正文，保留幂等标识")
+async def discard_voice_draft(
+    session_id: UUID, attempt_id: UUID, drafts: DraftDependency,
+) -> Response:
+    await drafts.discard(str(session_id), str(attempt_id))
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @router.websocket("/{session_id}/voice")

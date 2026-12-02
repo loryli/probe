@@ -19,15 +19,21 @@ const planChoice = ref<HTMLSelectElement | null>(null)
 const answerEditor = ref<HTMLTextAreaElement | null>(null)
 const microphoneActive = ref(false)
 const recordingPreviewActive = ref(false)
-const voiceMode = ref<'segment' | 'realtime'>('segment')
+// 只记输入方式偏好，不在浏览器存储语音正文；刷新后可读取同题服务端定稿。
+function preferredVoiceMode(): 'segment' | 'realtime' {
+  try { return sessionStorage.getItem('probe.voice.input-mode') === 'realtime' ? 'realtime' : 'segment' }
+  catch { return 'segment' }
+}
+const voiceMode = ref<'segment' | 'realtime'>(preferredVoiceMode())
 function switchVoiceMode(mode: 'segment' | 'realtime') {
   if (voiceMode.value === mode) return
   if (interview.voiceDraftActive.value
-    && !window.confirm('切换会停止录音并放弃尚未使用的语音草稿，继续吗？')) return
+    && !window.confirm('切换会停止录音并放弃本页尚未使用的语音编辑；实时识别已保存的定稿仍可在到期前恢复。继续吗？')) return
   microphoneActive.value = false
   recordingPreviewActive.value = false
   interview.voiceDraftActive.value = false
   voiceMode.value = mode
+  try { sessionStorage.setItem('probe.voice.input-mode', mode) } catch { /* 不支持存储时仍可使用。 */ }
 }
 const playback = useQuestionPlayback(() => {
   const question = interview.currentQuestion.value
