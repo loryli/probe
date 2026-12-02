@@ -8,7 +8,7 @@ type Phase = 'idle' | 'permission' | 'connecting' | 'recording' | 'finishing' | 
 type Segment = { preview: string; final?: string }
 type VoiceEvent = {
   v: number; type: string; connection_id: string; turn_id: string; attempt_id: string
-  segment_id?: string; segment_order?: string[]; text?: string; message?: string; reason?: string
+  segment_id?: string; segment_order?: string[]; text?: string; message?: string; reason?: string; code?: string
   draft?: VoiceDraft
 }
 
@@ -26,6 +26,7 @@ export function useRealtimeVoice(
   const recoverable = ref<VoiceDraft[]>([])
   const recoveryBusy = ref(false)
   const recoveryNotice = ref('')
+  const errorCode = ref('')
   const handledAttempts = new Set<string>()
   let disposed = false
   let recoveryGeneration = 0
@@ -49,11 +50,17 @@ export function useRealtimeVoice(
   let capture: PcmCapture | null = null
   let seq = 0
   let attemptId = ''
+  let attemptMayExist = false
   let connectionId = ''
   let recordingTimer: number | undefined
   let heartbeat: number | undefined
   let finalTimer: number | undefined
   let connectTimer: number | undefined
+  let permissionTimer: number | undefined
+  let captureTimer: number | undefined
+  let captureAbort: AbortController | null = null
+  let lastServerAt = 0
+  let detachDeviceListeners: (() => void) | null = null
   let rejectReady: ((error: Error) => void) | null = null
 
   function finalText() {
@@ -89,6 +96,8 @@ export function useRealtimeVoice(
       return false
     }
     attemptId = draft.attempt_id
+    attemptMayExist = true
+    errorCode.value = draft.error_code ?? ''
     segments.value = Object.fromEntries(draft.segments.map((item) => [item.segment_id, {
       preview: '', final: item.text,
     }]))
@@ -102,13 +111,21 @@ export function useRealtimeVoice(
   }
 
   async function restoreDraft(id: string) {
-    if (phase.value !== 'idle' || recoveryBusy.value) return
+    if (active.value || recoveryBusy.value) return
+    if (draftActive.value && candidate.value.trim()
+      && !window.confirm('载入将替换语音核对区的本页文字，回答框中的内容保持不变。确认重新读取定稿？')) return
     const token = ++recoveryGeneration
     const current = target()
+    const previousCandidate = candidate.value
+    const previousGeneration = generation
     recoveryBusy.value = true
     try {
       const draft = await voiceApi.get(current.sessionId, id)
-      if (disposed || token !== recoveryGeneration || phase.value !== 'idle') return
+      if (disposed || token !== recoveryGeneration || active.value || previousGeneration !== generation) return
+      if (candidate.value !== previousCandidate) {
+        recoveryNotice.value = '读取期间你修改了文字，已保留本页编辑；需要时可再次明确载入。'
+        return
+      }
       installDraft(draft)
     } catch (error) {
       if (!disposed && token === recoveryGeneration) recoveryNotice.value = error instanceof Error
@@ -119,22 +136,37 @@ export function useRealtimeVoice(
   }
 
   async function discardDraft(id = attemptId) {
+    if (recoveryBusy.value) return
     const current = target()
-    // 先释放麦克风，数据库失败也不继续录音；失败时保留可重新读取的入口。
-    if (id === attemptId) reset()
+    const isCurrent = id === attemptId
+    if (isCurrent && active.value) interrupt('录音已停止，正在确认草稿丢弃结果。', 'voice_cancelled')
+    if (isCurrent && !attemptMayExist) {
+      reset()
+      recoveryNotice.value = '已取消本页准备，没有启动识别请求。'
+      return
+    }
     recoveryBusy.value = true
     try {
-      await voiceApi.discard(current.sessionId, id)
+      await voiceApi.discard(current.sessionId, current.turnId, id)
       if (disposed) return
+      if (isCurrent) reset()
       handledAttempts.add(id)
       recoverable.value = recoverable.value.filter((item) => item.attempt_id !== id)
       recoveryNotice.value = '已丢弃这次识别的服务端定稿。'
     } catch (error) {
       if (!disposed) recoveryNotice.value = error instanceof Error
-        ? `本页已停止；服务端丢弃结果尚未确认。${error.message}` : '服务端丢弃未确认，请重新读取。'
+        ? `服务端丢弃结果尚未确认，本页文字保留。${error.message}` : '服务端丢弃未确认，请重新读取。'
     } finally {
       if (!disposed) recoveryBusy.value = false
     }
+  }
+
+  function readCurrentDraft() {
+    if (!attemptMayExist) {
+      recoveryNotice.value = '本次尚未发起识别，没有服务端定稿；可重新录制或继续打字。'
+      return
+    }
+    void restoreDraft(attemptId)
   }
 
   function applied() {
@@ -153,6 +185,8 @@ export function useRealtimeVoice(
   }
 
   function stopMicrophone() {
+    detachDeviceListeners?.()
+    detachDeviceListeners = null
     stream?.getTracks().forEach((track) => track.stop())
     stream = null
     microphoneActive.value = false
@@ -165,6 +199,10 @@ export function useRealtimeVoice(
     window.clearInterval(heartbeat)
     window.clearTimeout(finalTimer)
     window.clearTimeout(connectTimer)
+    window.clearTimeout(permissionTimer)
+    window.clearTimeout(captureTimer)
+    captureAbort?.abort()
+    captureAbort = null
     rejectReady?.(new Error('本次语音已停止。'))
     rejectReady = null
     const previousCapture = capture
@@ -172,6 +210,7 @@ export function useRealtimeVoice(
     void previousCapture?.stop().catch(() => undefined)
     const previousContext = context
     context = null
+    if (previousContext) previousContext.onstatechange = null
     void previousContext?.close().catch(() => undefined)
     const previousSocket = socket
     socket = null
@@ -181,13 +220,18 @@ export function useRealtimeVoice(
     }
   }
 
-  function interrupt(message: string) {
+  function interrupt(message: string, code = 'voice_interrupted') {
     if (phase.value === 'idle' || phase.value === 'review' || phase.value === 'interrupted') return
     generation++
     candidate.value = finalText()
     phase.value = 'interrupted'
     notice.value = message
+    errorCode.value = code
     release()
+  }
+
+  function stopForText() {
+    interrupt('录音已停止，可在下方继续打字；已收到的定稿保留在核对区，尚未使用的文字不会自动提交。', 'voice_manual_stop')
   }
 
   function reset() {
@@ -199,13 +243,15 @@ export function useRealtimeVoice(
     segments.value = {}
     order.value = []
     seconds.value = 0
+    errorCode.value = ''
+    attemptMayExist = false
   }
 
   function sendChunk(bytes: Uint8Array, inputLevel: number, token: number) {
     if (token !== generation || !['recording', 'finishing'].includes(phase.value)) return
     level.value = Math.min(1, inputLevel * 5)
     if (!socket || socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 128_000) {
-      interrupt('网络发送积压，录音已停止。请核对已定稿文字，不会自动重连或提交。')
+      interrupt('网络发送积压，录音已停止。请核对已定稿文字，不会自动重连或提交。', 'voice_audio_backpressure')
       return
     }
     let binary = ''
@@ -213,7 +259,7 @@ export function useRealtimeVoice(
     try {
       command('input.audio', { seq: ++seq, audio: btoa(binary) })
     } catch {
-      interrupt('音频未能发送，已定稿文字仍保留在本页。')
+      interrupt('音频未能发送，已定稿文字仍保留在本页。', 'voice_audio_send_failed')
     }
   }
 
@@ -230,7 +276,7 @@ export function useRealtimeVoice(
       stopMicrophone()
       if (token !== generation) return
       command('input.finish', { last_seq: seq, reason })
-      finalTimer = window.setTimeout(() => interrupt('尾句识别未完成，请核对已定稿文字。'), 10_000)
+      finalTimer = window.setTimeout(() => interrupt('尾句识别未完成，请核对已定稿文字。', 'voice_finalize_timeout'), 10_000)
     } catch (error) {
       if (token === generation) interrupt(error instanceof Error ? error.message : '录音收尾失败。')
     }
@@ -243,9 +289,13 @@ export function useRealtimeVoice(
     notice.value = '等待麦克风权限…'
     seq = 0
     attemptId = crypto.randomUUID()
+    attemptMayExist = false
     connectionId = crypto.randomUUID()
     const current = target()
     try {
+      permissionTimer = window.setTimeout(() => interrupt(
+        '麦克风准备超时，已停止本次操作；可处理浏览器权限后明确重录，或继续打字。', 'voice_permission_timeout',
+      ), 20_000)
       const audioContext = new AudioContext()
       context = audioContext
       await audioContext.resume()
@@ -256,7 +306,22 @@ export function useRealtimeVoice(
         mic.getTracks().forEach((track) => track.stop())
         return
       }
+      window.clearTimeout(permissionTimer)
       stream = mic
+      const deviceLost = () => interrupt('麦克风已断开或被系统暂停，请核对定稿后手动重录。', 'voice_device_lost')
+      mic.getAudioTracks().forEach((track) => {
+        track.addEventListener('ended', deviceLost)
+        track.addEventListener('mute', deviceLost)
+      })
+      detachDeviceListeners = () => mic.getAudioTracks().forEach((track) => {
+        track.removeEventListener('ended', deviceLost)
+        track.removeEventListener('mute', deviceLost)
+      })
+      audioContext.onstatechange = () => {
+        if (active.value && audioContext.state !== 'running') interrupt(
+          '浏览器音频已暂停，录音已停止；返回前台后请手动继续，不会自动开麦。', 'voice_audio_suspended',
+        )
+      }
       microphoneActive.value = true
       phase.value = 'connecting'
       notice.value = '正在连接实时识别…'
@@ -267,10 +332,13 @@ export function useRealtimeVoice(
       socket = channel
       await new Promise<void>((resolve, reject) => {
         rejectReady = reject
-        connectTimer = window.setTimeout(() => interrupt('实时识别连接超时，可重录或改用分段转写。'), 15_000)
+        connectTimer = window.setTimeout(() => interrupt('实时识别连接超时，可重录或改用分段转写。', 'voice_connect_timeout'), 15_000)
         channel.onopen = () => {
           if (token !== generation) return
-          try { command('input.start') } catch { interrupt('未能开始实时识别。') }
+          try {
+            command('input.start')
+            attemptMayExist = true
+          } catch { interrupt('未能开始实时识别。', 'voice_connection_failed') }
         }
         channel.onmessage = (event: MessageEvent<string>) => {
           if (token !== generation || socket !== channel) return
@@ -284,8 +352,9 @@ export function useRealtimeVoice(
             return
           }
           if (message.v !== 1 || message.turn_id !== current.turnId || message.connection_id !== connectionId) return
+          lastServerAt = performance.now()
           if (message.type === 'voice.error') {
-            interrupt(message.message || '实时识别失败，请核对字幕。')
+            interrupt(message.message || '实时识别失败，请核对字幕。', message.code)
             return
           }
           if (message.attempt_id !== attemptId) return
@@ -301,6 +370,13 @@ export function useRealtimeVoice(
           } else if (['transcript.preview', 'segment.final'].includes(message.type)) {
             if (!message.segment_id || typeof message.text !== 'string' || message.text.length > 8000) {
               interrupt('识别文本不符合要求，请核对已有文字。')
+              return
+            }
+            if (!Array.isArray(message.segment_order) || message.segment_order.length > 128
+              || message.segment_order.some((id) => typeof id !== 'string' || !id || id.length > 150)
+              || new Set(message.segment_order).size !== message.segment_order.length
+              || !message.segment_order.includes(message.segment_id)) {
+              interrupt('语音段落顺序无效，请核对已收到的定稿。', 'voice_segment_order')
               return
             }
             const id = message.segment_id
@@ -324,21 +400,31 @@ export function useRealtimeVoice(
             release()
           }
         }
-        channel.onerror = () => interrupt('实时语音连接失败，请检查配置、来源或网络。')
-        channel.onclose = () => interrupt('实时语音连接已断开，已定稿文字保留在本页。')
+        channel.onerror = () => interrupt('实时语音连接失败，请检查配置、来源或网络。', 'voice_connection_failed')
+        channel.onclose = () => interrupt('实时语音连接已断开，已定稿文字保留在本页。', 'voice_connection_closed')
       })
       if (token !== generation || disabled()) return
       heartbeat = window.setInterval(() => {
+        if (performance.now() - lastServerAt > 25_000) {
+          interrupt('语音服务长时间没有回应，录音已停止。可读取定稿，不会自动重连。', 'voice_connection_timeout')
+          return
+        }
         try { command('ping') } catch { interrupt('语音连接中断，请核对字幕。') }
-      }, 15_000)
+      }, 5_000)
+      captureAbort = new AbortController()
+      captureTimer = window.setTimeout(() => interrupt(
+        '浏览器音频初始化超时，已停止采集；可改用分段录音或打字。', 'voice_capture_timeout',
+      ), 8_000)
       const recording = await createPcmCapture(
         audioContext, mic, (bytes, inputLevel) => sendChunk(bytes, inputLevel, token),
-        () => void finish('limit'), () => interrupt('浏览器音频处理中断，请核对字幕。'),
+        () => void finish('limit'), () => interrupt('浏览器音频处理中断，请核对字幕。', 'voice_capture_failed'),
+        captureAbort.signal,
       )
       if (token !== generation || disabled()) {
         await recording.stop()
         return
       }
+      window.clearTimeout(captureTimer)
       capture = recording
       phase.value = 'recording'
       notice.value = '正在聆听，文字仅为草稿，尚未保存为回答。'
@@ -356,22 +442,30 @@ export function useRealtimeVoice(
   }
 
   function stopWhenHidden() {
-    if (document.hidden) interrupt('页面已离开前台，录音已停止。请核对字幕后再继续。')
+    if (document.hidden) interrupt('页面已离开前台，录音已停止。请核对字幕后再继续。', 'voice_page_hidden')
   }
-  function pageExit() { reset() }
+  function pageExit() { interrupt('页面已离开，录音已停止；返回后请核对草稿。', 'voice_page_hidden') }
+  function networkLost() { interrupt('网络已断开，录音已停止；连接恢复后可读取定稿或手动补录。', 'voice_network_offline') }
+  function pageRestored(event: PageTransitionEvent) {
+    if (event.persisted) void loadDrafts()
+  }
   watch(disabled, (value) => {
-    if (value) interrupt('作答状态已变化，录音已停止；已定稿文字保留在本页。')
+    if (value) interrupt('作答状态已变化，录音已停止；已定稿文字保留在本页。', 'voice_answer_state_changed')
   }, { flush: 'sync' })
   onMounted(() => {
     void loadDrafts()
     document.addEventListener('visibilitychange', stopWhenHidden)
     window.addEventListener('pagehide', pageExit)
+    window.addEventListener('pageshow', pageRestored)
+    window.addEventListener('offline', networkLost)
   })
   onBeforeUnmount(() => {
     disposed = true
     recoveryGeneration++
     document.removeEventListener('visibilitychange', stopWhenHidden)
     window.removeEventListener('pagehide', pageExit)
+    window.removeEventListener('pageshow', pageRestored)
+    window.removeEventListener('offline', networkLost)
     reset()
   })
 
@@ -379,5 +473,7 @@ export function useRealtimeVoice(
     phase, candidate, notice, seconds, level, supported, liveText, unfinished,
     active, microphoneActive, draftActive, start, finish, reset,
     recoverable, recoveryBusy, recoveryNotice, loadDrafts, restoreDraft, discardDraft, applied,
+    errorCode, stopForText,
+    readCurrentDraft,
   }
 }

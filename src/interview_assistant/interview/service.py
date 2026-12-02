@@ -165,6 +165,7 @@ class InterviewService:
             model=configuration_status(self.settings),
             voice_transcription_configured=self.settings.voice_transcription_configured,
             voice_realtime_configured=self.settings.voice_realtime_configured,
+            voice_tts_configured=self.settings.voice_tts_configured,
         )
 
     async def require_session(self, session_id: str, *, lock: bool = False) -> InterviewSession:

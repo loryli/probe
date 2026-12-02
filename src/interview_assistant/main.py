@@ -48,6 +48,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             if database is not None and settings.environment == "local" and database.is_sqlite:
                 await database.initialize_local()
+            if database is not None:
+                await app.state.voice_runtime.start(database)
             logger.info("Application started; database_configured=%s", database is not None)
             yield
         finally:

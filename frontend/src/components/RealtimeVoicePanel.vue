@@ -9,6 +9,8 @@ const emit = defineEmits<{
   apply: [text: string]
   'microphone-active': [active: boolean]
   'draft-active': [active: boolean]
+  'edit-text': []
+  fallback: []
 }>()
 const voice = useRealtimeVoice(
   () => ({ sessionId: props.sessionId, turnId: props.turnId }), () => props.disabled,
@@ -18,15 +20,32 @@ watch(voice.draftActive, (active) => emit('draft-active', active), { flush: 'syn
 const merged = computed(() => props.answer.trim()
   ? `${props.answer}\n\n${voice.candidate.value}` : voice.candidate.value)
 const canUse = computed(() => !props.disabled && !voice.active.value
+  && !voice.recoveryBusy.value
   && Boolean(voice.candidate.value.trim()) && merged.value.length <= 8000)
 const clock = computed(() => `${Math.floor(voice.seconds.value / 60)}:${String(voice.seconds.value % 60).padStart(2, '0')}`)
 
 function useDraft() {
-  if (!canUse.value) return
+  if (!canUse.value) return false
   if (voice.phase.value === 'interrupted'
-    && !window.confirm('识别中断，文字可能不完整。使用当前已定稿文字到回答框，之后手工核对？')) return
+    && !window.confirm('识别中断，文字可能不完整。使用当前已定稿文字到回答框，之后手工核对？')) return false
   emit('apply', merged.value)
   voice.applied()
+  return true
+}
+async function supplement() {
+  if (props.disabled || voice.active.value || voice.recoveryBusy.value) return
+  if (voice.candidate.value.trim()) {
+    if (!useDraft()) return
+  } else voice.reset()
+  await voice.start()
+}
+function editText() {
+  voice.stopForText()
+  emit('edit-text')
+}
+function useFallback() {
+  voice.stopForText()
+  emit('fallback')
 }
 function discard() {
   if (voice.draftActive.value && !window.confirm('停止识别并丢弃这次识别的本页文字与服务端定稿？回答框中的文字不受影响。')) return
@@ -66,7 +85,7 @@ function discardSaved(id: string) {
             · {{ draft.transcript.length }} 字 · {{ new Date(draft.expires_at).toLocaleTimeString('zh-CN') }} 到期</div>
           <div class="voice-controls">
             <button class="text-action" type="button"
-              :disabled="voice.phase.value !== 'idle' || voice.recoveryBusy.value" @click="voice.restoreDraft(draft.attempt_id)">载入核对</button>
+              :disabled="voice.active.value || voice.recoveryBusy.value" @click="voice.restoreDraft(draft.attempt_id)">载入核对</button>
             <button class="text-action" type="button" :disabled="voice.active.value || voice.recoveryBusy.value"
               @click="discardSaved(draft.attempt_id)">丢弃</button>
           </div>
@@ -85,6 +104,17 @@ function discardSaved(id: string) {
       <div class="voice-controls"><button class="button button-outline button-small" type="button"
         :disabled="!canUse" @click="useDraft">{{ answer.trim() ? '追加到回答框' : '使用到回答框' }}</button>
         <span>使用后仍需提交；需要补录时，先使用这段文字，再开始下一段。</span></div>
+      <div class="voice-controls">
+        <button v-if="voice.phase.value === 'interrupted'" class="text-action" type="button"
+          :disabled="voice.recoveryBusy.value" @click="voice.readCurrentDraft">重新读取本次定稿</button>
+        <button class="text-action" type="button" :disabled="disabled || voice.recoveryBusy.value || (Boolean(voice.candidate.value.trim()) && !canUse)"
+          @click="supplement">{{ voice.candidate.value.trim() ? '使用本段并补录' : '重新录一段' }}</button>
+      </div>
+      <p v-if="voice.errorCode.value" class="realtime-notice">中断标识：{{ voice.errorCode.value }}。读取草稿不重新识别；手动补录会新建识别调用。</p>
     </template>
+    <div class="voice-controls realtime-alternatives">
+      <button class="text-action" type="button" :disabled="disabled || voice.recoveryBusy.value" @click="editText">停止语音，继续打字</button>
+      <button class="text-action" type="button" :disabled="disabled || voice.recoveryBusy.value" @click="useFallback">改用分段录音</button>
+    </div>
   </section>
 </template>

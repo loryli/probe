@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, PositiveFloat, SecretStr, field_validator
+from pydantic import Field, PositiveFloat, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
@@ -33,6 +33,12 @@ class Settings(BaseSettings):
     voice_asr_model: str = "qwen3-asr-flash-realtime"
     voice_asr_ws_url: str | None = None
     voice_allowed_origins: tuple[str, ...] = ()
+    voice_tts_enabled: bool = False
+    voice_tts_model: str = "cosyvoice-v3-flash"
+    voice_tts_voice: str = "longanyang"
+    voice_tts_ws_url: str | None = None
+    voice_tts_sample_rate: int = 24000
+    voice_tts_rate: float = Field(default=1.0, ge=0.5, le=2.0)
     qwen_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     qwen_timeout_seconds: float = Field(default=120, ge=10, le=300)
     # 简历提取与实时面试分开预算，避免为批处理延长实时等待。
@@ -64,16 +70,23 @@ class Settings(BaseSettings):
             raise ValueError("Qwen 模型标识不能为空，最多 150 字符")
         return value.strip() if value else None
 
-    @field_validator("voice_asr_model")
+    @field_validator("voice_asr_model", "voice_tts_model", "voice_tts_voice")
     @classmethod
     def validate_voice_model(cls, value: str) -> str:
         if not value.strip() or len(value) > 150:
-            raise ValueError("实时语音模型标识不能为空，最多 150 字符")
+            raise ValueError("语音模型或音色标识不能为空，最多 150 字符")
         return value.strip()
 
-    @field_validator("voice_asr_ws_url")
+    @field_validator("voice_tts_sample_rate")
     @classmethod
-    def validate_voice_url(cls, value: str | None) -> str | None:
+    def validate_tts_sample_rate(cls, value: int) -> int:
+        if value not in {16000, 24000}:
+            raise ValueError("voice_tts_sample_rate 仅支持 16000 或 24000")
+        return value
+
+    @field_validator("voice_asr_ws_url", "voice_tts_ws_url")
+    @classmethod
+    def validate_voice_url(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value is None:
             return None
         parsed = urlsplit(value)
@@ -81,10 +94,11 @@ class Settings(BaseSettings):
         allowed = host in {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"} or bool(
             re.fullmatch(r"[a-z0-9-]+\.(cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com", host)
         )
+        expected_path = "/api-ws/v1/realtime" if info.field_name == "voice_asr_ws_url" else "/api-ws/v1/inference"
         if (parsed.scheme != "wss" or not allowed or parsed.port not in {None, 443}
                 or parsed.username or parsed.password or parsed.query or parsed.fragment
-                or parsed.path != "/api-ws/v1/realtime"):
-            raise ValueError("voice_asr_ws_url 必须为百炼 realtime WSS 地址，不含凭据或查询参数")
+                or parsed.path != expected_path):
+            raise ValueError(f"{info.field_name} 必须为百炼 {expected_path} WSS 地址，不含凭据或查询参数")
         return value
 
     @field_validator("voice_allowed_origins")
@@ -117,6 +131,11 @@ class Settings(BaseSettings):
     def voice_realtime_configured(self) -> bool:
         return bool(self.voice_enabled and self.qwen_api_key and self.voice_asr_ws_url
                     and self.resolved_voice_origins)
+
+    @property
+    def voice_tts_configured(self) -> bool:
+        return bool(self.voice_enabled and self.voice_tts_enabled and self.qwen_api_key
+                    and self.voice_tts_ws_url and self.resolved_voice_origins)
 
     @field_validator("database_url")
     @classmethod

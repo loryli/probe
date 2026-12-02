@@ -5,6 +5,7 @@ import RealtimeVoicePanel from '../components/RealtimeVoicePanel.vue'
 import ObjectiveProbePoints from '../components/ObjectiveProbePoints.vue'
 import { useInterview } from '../composables/useInterview'
 import { useQuestionPlayback } from '../composables/useQuestionPlayback'
+import { useCloudQuestionPlayback } from '../composables/useCloudQuestionPlayback'
 import type { InterviewTurn } from '../types'
 
 const interview = useInterview()
@@ -35,12 +36,18 @@ function switchVoiceMode(mode: 'segment' | 'realtime') {
   voiceMode.value = mode
   try { sessionStorage.setItem('probe.voice.input-mode', mode) } catch { /* 不支持存储时仍可使用。 */ }
 }
+const cloudPlayback = useCloudQuestionPlayback(() => {
+  const question = interview.currentQuestion.value
+  const session = interview.session.value
+  if (!interview.canAnswer.value || !session || !question || !interview.options.value?.voice_tts_configured) return null
+  return { sessionId: session.id, turnId: question.id }
+}, () => microphoneActive.value || recordingPreviewActive.value)
 const playback = useQuestionPlayback(() => {
   const question = interview.currentQuestion.value
   const session = interview.session.value
   if (!interview.canAnswer.value || !session || !question?.text.trim()) return null
   return { key: `${session.id}:${question.id}`, text: question.text }
-}, () => microphoneActive.value || recordingPreviewActive.value)
+}, () => microphoneActive.value || recordingPreviewActive.value || cloudPlayback.active.value)
 const now = ref(Date.now())
 const observedAt = ref(Date.now())
 let timer: number | undefined
@@ -146,6 +153,11 @@ function useVoiceDraft(text: string) {
   if (!interview.canAnswer.value) return
   interview.answer.value = text
   void nextTick(() => answerEditor.value?.focus())
+}
+function focusAnswer() { void nextTick(() => answerEditor.value?.focus()) }
+function stopCloudAndAnswer() {
+  cloudPlayback.stop()
+  focusAnswer()
 }
 function toggleHistory() { historyOpen.value = !historyOpen.value }
 function openRecordDialog() {
@@ -342,14 +354,22 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
             <div class="composer-label">
               <label for="answer-draft">你的回答</label>
               <div class="composer-tools">
+                <button v-if="interview.options.value?.voice_tts_configured && cloudPlayback.supported"
+                  class="button button-outline button-small question-playback" type="button"
+                  :disabled="!interview.canAnswer.value || microphoneActive || recordingPreviewActive"
+                  @click="cloudPlayback.toggle">{{ cloudPlayback.active.value ? '停止云端播报' : '云端读题' }}</button>
+                <button v-if="cloudPlayback.active.value" class="button button-outline button-small"
+                  type="button" @click="stopCloudAndAnswer">停止播报并回答</button>
                 <button v-if="playback.supported" class="button button-outline button-small question-playback"
-                  type="button" :disabled="!interview.canAnswer.value || microphoneActive || recordingPreviewActive" @click="playback.toggle">
-                  {{ playback.state.value === 'idle' ? '朗读本题' : '停止朗读' }}
+                  type="button" :disabled="!interview.canAnswer.value || microphoneActive || recordingPreviewActive || cloudPlayback.active.value" @click="playback.toggle">
+                  {{ playback.state.value === 'idle' ? '设备朗读' : '停止朗读' }}
                 </button>
                 <span>{{ interview.answer.value.length.toLocaleString() }} / 8,000</span>
               </div>
             </div>
             <p v-if="playback.error.value" class="playback-notice" role="status">{{ playback.error.value }}</p>
+            <p v-if="cloudPlayback.error.value" class="playback-notice" role="alert">{{ cloudPlayback.error.value }}</p>
+            <p v-if="cloudPlayback.notice.value" class="playback-notice" role="status">{{ cloudPlayback.notice.value }}</p>
             <div v-if="interview.options.value?.voice_realtime_configured" class="voice-mode-picker" role="group" aria-label="语音输入方式">
               <button type="button" :aria-pressed="voiceMode === 'segment'" :disabled="!interview.canAnswer.value"
                 @click="switchVoiceMode('segment')">分段录音</button>
@@ -359,12 +379,13 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
             <RealtimeVoicePanel v-if="voiceMode === 'realtime' && interview.options.value?.voice_realtime_configured"
               :key="`live:${interview.session.value.id}:${interview.currentQuestion.value.id}`"
               :session-id="interview.session.value.id" :turn-id="interview.currentQuestion.value.id"
-              :answer="interview.answer.value" :disabled="!interview.canAnswer.value"
+              :answer="interview.answer.value" :disabled="!interview.canAnswer.value || cloudPlayback.active.value"
               @draft-active="interview.voiceDraftActive.value = $event"
+              @edit-text="focusAnswer" @fallback="switchVoiceMode('segment')"
               @microphone-active="microphoneActive = $event" @apply="useVoiceDraft" />
             <VoiceAnswer v-else :key="`${interview.session.value.id}:${interview.currentQuestion.value.id}`"
               :session-id="interview.session.value.id" :turn-id="interview.currentQuestion.value.id"
-              :answer="interview.answer.value" :disabled="!interview.canAnswer.value"
+              :answer="interview.answer.value" :disabled="!interview.canAnswer.value || cloudPlayback.active.value"
               :configured="interview.options.value?.voice_transcription_configured"
               @draft-active="interview.voiceDraftActive.value = $event"
               @preview-active="recordingPreviewActive = $event"

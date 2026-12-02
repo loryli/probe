@@ -15,12 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, m
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from interview_assistant.api.dependencies import DatabaseDependency
+from interview_assistant.api.dependencies import DatabaseDependency, SettingsDependency
 from interview_assistant.config import Settings
 from interview_assistant.database import Database
 from interview_assistant.interview.errors import InterviewError
 from interview_assistant.interview.models import InterviewSession
 from interview_assistant.interview.voice_drafts import VoiceDraftList, VoiceDraftRead, VoiceDraftStore
+from interview_assistant.interview.voice_playback import PlaybackCache, PlaybackInfo, QuestionPlayback, current_speech
 from interview_assistant.interview.voice_providers import RealtimeASR, VoiceFailure, connect_asr
 
 router = APIRouter(prefix="/interviews", tags=["interview-voice"])
@@ -33,10 +34,16 @@ class VoiceCommand(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     v: Literal[1]
-    type: Literal["input.start", "input.audio", "input.finish", "input.cancel", "ping", "pong"]
+    type: Literal[
+        "input.start", "input.audio", "input.finish", "input.cancel", "ping", "pong",
+        "playback.start", "playback.stop", "playback.ack", "playback.drained",
+    ]
     event_id: UUID
     turn_id: UUID
     attempt_id: UUID | None = None
+    playback_id: UUID | None = None
+    signature: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    allow_synthesis: bool = False
     seq: int | None = Field(default=None, ge=1)
     audio: str | None = Field(default=None, max_length=21_848)
     last_seq: int | None = Field(default=None, ge=0)
@@ -44,12 +51,24 @@ class VoiceCommand(BaseModel):
 
     @model_validator(mode="after")
     def command_fields(self) -> "VoiceCommand":
-        extra = self.model_fields_set - {"v", "type", "event_id", "turn_id", "attempt_id"}
+        extra = self.model_fields_set - {"v", "type", "event_id", "turn_id", "attempt_id", "playback_id"}
         allowed = {
             "input.audio": {"seq", "audio"}, "input.finish": {"last_seq", "reason"},
+            "playback.start": {"signature", "allow_synthesis"}, "playback.ack": {"seq"},
+            "playback.drained": {"last_seq"},
         }.get(self.type, set())
         if extra - allowed or (self.type.startswith("input.") and self.attempt_id is None):
             raise ValueError("invalid voice command")
+        if self.type.startswith("playback.") and (self.playback_id is None or self.attempt_id is not None):
+            raise ValueError("playback_id is required")
+        if self.type.startswith("input.") and self.playback_id is not None:
+            raise ValueError("unexpected playback_id")
+        if self.type == "playback.start" and self.signature is None:
+            raise ValueError("signature is required")
+        if self.type == "playback.ack" and self.seq is None:
+            raise ValueError("seq is required")
+        if self.type == "playback.drained" and self.last_seq is None:
+            raise ValueError("last_seq is required")
         if self.type == "input.audio" and (self.seq is None or not self.audio):
             raise ValueError("audio and seq are required")
         if self.type == "input.finish" and self.last_seq is None:
@@ -64,10 +83,13 @@ class VoiceRuntime:
         self.active: set[asyncio.Task[Any]] = set()
         self.owners: set[str] = set()
         self.attempts: dict[str, float] = {}
+        self.maintenance_task: asyncio.Task[None] | None = None
+        self.stopping = False
+        self.playback_cache = PlaybackCache()
 
     def claim(self) -> bool:
         task = asyncio.current_task()
-        if task is None or self.active:
+        if task is None or self.active or self.stopping:
             return False
         self.active.add(task)
         return True
@@ -81,11 +103,40 @@ class VoiceRuntime:
             raise VoiceFailure("voice_rate_limited", "本时段语音尝试较多，请稍后再试或使用文字。")
         self.attempts[attempt_id] = now + 1800
 
+    async def start(self, database: Database) -> None:
+        self.stopping = False
+        store = VoiceDraftStore(database, self.owners)
+        # 新表尚未迁移时不阻断原文字服务，不主动执行非 local 迁移。
+        try:
+            await store.maintain(recover_orphans=True)
+        except (SQLAlchemyError, TimeoutError):
+            logger.warning("Voice draft startup maintenance unavailable; check database migrations")
+        self.maintenance_task = asyncio.create_task(self.maintain_loop(store))
+
+    async def maintain_loop(self, store: VoiceDraftStore) -> None:
+        failed = False
+        while True:
+            await asyncio.sleep(60)
+            self.playback_cache.expire()
+            try:
+                await store.maintain()
+                failed = False
+            except (SQLAlchemyError, TimeoutError):
+                if not failed:
+                    logger.warning("Voice draft cleanup unavailable; expired drafts remain unreadable")
+                failed = True
+
     async def close(self) -> None:
+        self.stopping = True
+        if self.maintenance_task is not None:
+            self.maintenance_task.cancel()
+            await asyncio.gather(self.maintenance_task, return_exceptions=True)
+            self.maintenance_task = None
         tasks = tuple(self.active)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.playback_cache.clear()
 
 
 class VoiceConnection:
@@ -177,7 +228,6 @@ class VoiceConnection:
                 await self.provider.send("session.finish")
 
     async def client_loop(self) -> None:
-        assert self.provider is not None
         while True:
             command = await self.receive()
             if command.type in {"ping", "pong"}:
@@ -187,16 +237,21 @@ class VoiceConnection:
             if str(command.attempt_id) != self.attempt_id:
                 raise VoiceFailure("voice_attempt_conflict", "录音标识与当前连接不一致。")
             if command.type == "input.start":
-                await self.emit("input.status", status="finalizing" if self.finishing else "capturing")
+                status = "finalizing" if self.finishing else "capturing" if self.provider else "connecting"
+                await self.emit("input.status", status=status)
             elif command.type == "input.cancel":
                 await self.drafts.discard(self.session_id, self.attempt_id)
                 await self.emit("voice.closed", reason="cancelled")
                 return
             elif command.type == "input.finish":
+                if self.provider is None:
+                    raise VoiceFailure("voice_not_ready", "识别尚未就绪，没有接收音频。")
                 if command.last_seq != self.last_seq:
                     raise VoiceFailure("voice_audio_gap", "录音片段未收齐，请核对已定稿字幕。")
                 await self.finish(command.reason or "user")
             elif command.type == "input.audio":
+                if self.provider is None:
+                    raise VoiceFailure("voice_not_ready", "识别尚未就绪，没有接收音频。")
                 if self.finishing:
                     raise VoiceFailure("voice_audio_closed", "录音已停止，未接收之后的音频。")
                 assert command.seq is not None and command.audio is not None
@@ -313,20 +368,33 @@ class VoiceConnection:
         while True:
             await asyncio.sleep(1)
             await self.require_turn()
+            await self.drafts.require_open(self.attempt_id, self.owner_token, allow_ready=bool(self.finishing))
             now = time.monotonic()
             if now - self.last_client > 45:
                 raise VoiceFailure("voice_connection_timeout", "语音连接已中断，请核对本页字幕。")
             if self.finishing and now - self.finishing > 5:
                 raise VoiceFailure("voice_finalize_timeout", "尾句识别超时，可读取已保存的定稿后核对或补录。")
-            if not self.finishing and now - self.started > 183:
+            if self.started and not self.finishing and now - self.started > 183:
                 await self.finish("limit")
+
+    async def provider_session(self) -> None:
+        await self.require_turn()
+        await self.drafts.require_open(self.attempt_id, self.owner_token)
+        logger.info("Voice provider starting; attempt_id=%s", self.attempt_id)
+        async with connect_asr(self.settings) as provider:
+            await self.require_turn()
+            await self.drafts.require_open(self.attempt_id, self.owner_token)
+            self.provider = provider
+            self.started = time.monotonic()
+            await self.emit("input.ready")
+            await self.provider_loop()
 
     async def relay(self) -> None:
         tasks = [asyncio.create_task(method()) for method in (
-            self.send_loop, self.client_loop, self.provider_loop, self.guard_loop,
+            self.send_loop, self.client_loop, self.provider_session, self.guard_loop,
         )]
         try:
-            async with asyncio.timeout(195):
+            async with asyncio.timeout(210):
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()
@@ -340,8 +408,15 @@ class VoiceConnection:
         await self.ws.accept()
         try:
             command = await asyncio.wait_for(self.receive(), timeout=10)
+            if command.type == "playback.start":
+                if not self.settings.voice_tts_configured:
+                    raise VoiceFailure("tts_disabled", "云端读题未启用，可使用设备朗读或文字。")
+                await QuestionPlayback(self, self.runtime.playback_cache).run(command)
+                return
             if command.type != "input.start" or command.attempt_id is None:
                 raise VoiceFailure("voice_start_required", "请先明确开始录音。")
+            if not self.settings.voice_realtime_configured:
+                raise VoiceFailure("voice_disabled", "实时识别未启用，可使用分段录音或文字。")
             self.attempt_id = str(command.attempt_id)
             await self.require_turn()
             self.runtime.owners.add(self.owner_token)
@@ -355,13 +430,7 @@ class VoiceConnection:
                 return
             self.owns_attempt = True
             self.runtime.remember(self.attempt_id)
-            logger.info("Voice provider starting; attempt_id=%s", self.attempt_id)
-            async with connect_asr(self.settings) as provider:
-                self.provider = provider
-                await self.require_turn()
-                self.started = time.monotonic()
-                await self.emit("input.ready")
-                await self.relay()
+            await self.relay()
         except WebSocketDisconnect:
             pass
         except Exception as error:
@@ -428,9 +497,9 @@ async def read_voice_draft(
 @router.delete("/{session_id}/voice-drafts/{attempt_id}", status_code=204,
                summary="丢弃实时语音草稿正文，保留幂等标识")
 async def discard_voice_draft(
-    session_id: UUID, attempt_id: UUID, drafts: DraftDependency,
+    session_id: UUID, attempt_id: UUID, drafts: DraftDependency, turn_id: UUID | None = None,
 ) -> Response:
-    await drafts.discard(str(session_id), str(attempt_id))
+    await drafts.discard(str(session_id), str(attempt_id), str(turn_id) if turn_id is not None else None)
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
@@ -441,7 +510,7 @@ async def voice_socket(
     settings = cast(Settings, websocket.app.state.settings)
     database = cast(Database | None, websocket.app.state.database)
     runtime = cast(VoiceRuntime, websocket.app.state.voice_runtime)
-    if (not settings.voice_realtime_configured or database is None
+    if (not (settings.voice_realtime_configured or settings.voice_tts_configured) or database is None
             or websocket.headers.get("origin") not in settings.resolved_voice_origins):
         await websocket.close(code=1008)
         return
@@ -456,7 +525,7 @@ async def voice_socket(
     if not runtime.claim():
         await websocket.accept()
         await websocket.send_json(connection.event(
-            "voice.error", code="voice_busy", message="已有语音连接在使用，请先停止原录音后再试。",
+            "voice.error", code="voice_busy", message="已有语音连接在使用，请先停止原录音或播报后再试。",
         ))
         await websocket.close(code=1008)
         return
@@ -466,3 +535,25 @@ async def voice_socket(
         task = asyncio.current_task()
         if task is not None:
             runtime.active.discard(task)
+
+
+@router.get("/{session_id}/voice-playback", response_model=PlaybackInfo,
+            summary="读取当前正式问题的播放配置与缓存状态，不调用合成服务")
+async def voice_playback_info(
+    session_id: UUID, turn_id: UUID, request: Request, response: Response,
+    settings: SettingsDependency, database: DatabaseDependency,
+) -> PlaybackInfo:
+    if database is None or not settings.voice_tts_configured:
+        raise InterviewError("tts_disabled", "云端读题未配置，可使用设备朗读或文字。", 503)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        _, signature = await current_speech(database, settings, str(session_id), str(turn_id))
+    except VoiceFailure as error:
+        raise InterviewError(error.code, error.message, 409) from None
+    except (SQLAlchemyError, TimeoutError):
+        raise InterviewError("tts_database_unavailable", "当前问题暂时无法读取，请检查数据库状态。", 503) from None
+    runtime = cast(VoiceRuntime, request.app.state.voice_runtime)
+    return PlaybackInfo(
+        signature=signature, cached=runtime.playback_cache.get(signature) is not None,
+        sample_rate=settings.voice_tts_sample_rate,
+    )

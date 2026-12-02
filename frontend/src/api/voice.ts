@@ -19,7 +19,7 @@ export const voiceApi = {
   get: (sessionId: string, attemptId: string) => apiRequest<VoiceDraft>(
     `/interviews/${sessionId}/voice-drafts/${attemptId}`, undefined, 10_000,
   ),
-  discard: (sessionId: string, attemptId: string) => apiRequest<void>(
-    `/interviews/${sessionId}/voice-drafts/${attemptId}`, { method: 'DELETE' }, 10_000,
+  discard: (sessionId: string, turnId: string, attemptId: string) => apiRequest<void>(
+    `/interviews/${sessionId}/voice-drafts/${attemptId}?turn_id=${encodeURIComponent(turnId)}`, { method: 'DELETE' }, 10_000,
   ),
 }

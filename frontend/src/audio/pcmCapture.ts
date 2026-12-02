@@ -10,8 +10,11 @@ export async function createPcmCapture(
   onChunk: (bytes: Uint8Array, level: number) => void,
   onLimit: () => void,
   onError: () => void,
+  signal?: AbortSignal,
 ): Promise<PcmCapture> {
+  if (signal?.aborted) throw new Error('本次录音已取消。')
   await context.audioWorklet.addModule(captureUrl)
+  if (signal?.aborted) throw new Error('本次录音已取消。')
   const source = context.createMediaStreamSource(stream)
   const node = new AudioWorkletNode(context, 'probe-pcm-capture', {
     numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],

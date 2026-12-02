@@ -1,8 +1,8 @@
 # 实时语音面试 Architecture
 
-日期：2026-12-01。设计代码基线：`7889db5`。状态：目标架构；2026-12-02 Step 01–02 已交付实时识别和定稿持久化、同题恢复代码，待迁移与用户验收。TTS 与连续问答未实现，实际进度见 [Stepmap](STEPMAP.md)。
+日期：2026-12-01。设计代码基线：`7889db5`。状态：目标架构；2026-12-02 Step 01–04 已交付实时识别、定稿恢复、异常收束、清理和当前问题云端播报代码，待迁移与用户验收，S1 未验收。连续问答与自动流程未实现，实际进度见 [Stepmap](STEPMAP.md)。
 
-关联：[技术选型](RESEARCH_AND_SELECTION.md)、[产品 PRD](PRD.md)。本文总体描述目标契约；当前已实现 WS 的 input / transcript / segment、心跳、input.status 与 input.restored，以及持久化表和草稿列表 / GET / DELETE。playback 系列、TTS 配置、定时清理和完整异常恢复仍为后续设计。新增表迁移已交付，未实际执行。
+关联：[技术选型](RESEARCH_AND_SELECTION.md)、[产品 PRD](PRD.md)。本文总体描述目标契约；当前已实现 WS 的 input / transcript / segment、心跳、input.status 与 input.restored，以及持久化表、草稿列表 / GET / DELETE、单 worker 遗留收束、定时清理和 S1 异常停止 / 人工恢复。Step 04 增加当前问题只读播放配置、playback 系列与 TTS；自动聆听和自动提交仍为后续设计。新增表迁移已交付，未实际执行；异常矩阵未运行。
 
 ## 1. 约束与架构决策
 
@@ -187,6 +187,8 @@ S1 在 finalized 后进入人工核对再提交。S2 的“我答完了”预先
 | 客户端 → 服务端 | `playback.start` | 请求朗读当前正式问题，附 playback_id；文本由服务端读取 |
 | 服务端 → 客户端 | `playback.started` / `playback.audio` / `playback.finished` | 已知音频格式、递增 seq、音频数据与合成完成；合成完成不代表设备播完 |
 | 客户端 → 服务端 | `playback.stop` / `playback.drained` | 停止 / 本地已播完。drained 只驱动语音交互，不推进业务 |
+| 客户端 → 服务端 | `playback.ack` | Step 04 新增：设备按序播完音频块后确认累计 seq；限制服务端继续发送，不视为面试回答 |
+| 服务端 → 客户端 | `playback.status` / `playback.ended` | 重放只读原播放状态；ended 确认收到本地 drained，不触发录音 |
 | 双向 | `ping` / `pong` | 应用存活，不能替代麦克风或音频健康检查 |
 | 服务端 → 客户端 | `voice.error` / `voice.closed` | 稳定错误码、是否保留草稿、可用动作；不透出供应商原始异常 |
 
@@ -194,7 +196,7 @@ S1 在 finalized 后进入人工核对再提交。S2 的“我答完了”预先
 
 供应商 item 在创建 / 提交时确定段顺序，结合 previous_item_id 排序，不能按“最终识别先返回哪段”排序。每段预览 revision 递增，重复 final 不追加；所有已知段完成且收到 session.finished 后才给出完整 finalized。任一段失败则保留成功段并标记不完整。
 
-Step 02 已新增只读 `GET /interviews/{session_id}/voice-drafts/{attempt_id}`，返回已定稿段、状态、错误和 expires_at；同题发现入口为 `GET /interviews/{session_id}/voice-drafts?turn_id=...`，最多返回最近 20 条有效记录。不触发重连、识别或答案提交。外场次 attempt 返回 404；过期、已丢弃或非当前题不返回正文。`DELETE /interviews/{session_id}/voice-drafts/{attempt_id}` 丢弃正文并保留幂等记录，迟到写入不允许复活。WebSocket 不自动出现在 OpenAPI，以本文与代码维护；HTTP 定义按原约定重新导入 Apifox。
+Step 02 已新增只读 `GET /interviews/{session_id}/voice-drafts/{attempt_id}`，返回已定稿段、状态、错误和 expires_at；同题发现入口为 `GET /interviews/{session_id}/voice-drafts?turn_id=...`，最多返回最近 20 条有效记录。不触发重连、识别或答案提交。外场次 attempt 返回 404；过期、已丢弃或非当前题不返回正文。`DELETE /interviews/{session_id}/voice-drafts/{attempt_id}` 丢弃正文并保留幂等记录，迟到写入不允许复活。Step 03 新增可选 turn_id 查询参数：记录尚未创建时校验当前题，写入 cancelled 标识，避免取消与 start 竞争导致草稿复活。WebSocket 不自动出现在 OpenAPI，以本文与代码维护；HTTP 定义按原约定重新导入 Apifox。
 
 ### 5.3 供应商映射
 
@@ -240,7 +242,9 @@ ASR VAD 只拆分一份回答内的句子。应用结合最近 speech_started / 
 
 开始前短事务创建唯一 id，重复 id 核对归属后只读原任务；音频调用不持有事务。定稿按段短事务条件更新，检查 owner 与有效状态；中间预览留内存，不每 100 ms 写数据库。TTL 建议从尝试创建起 30 分钟，过期清除草稿正文并保留轻量幂等记录到场次删除；定时轻量清理与读取时清理结合，不继续宣称“到期立即消失”却只被动清理。
 
-现有 `InterviewTranscription` 继续管理完整 WAV 的分段任务，不改变其状态、45 秒超时和音频哈希幂等语义。Step 02 已交付 `InterviewVoiceAttempt` 与 `0016_interview_voice_attempt` 迁移：实际状态为 capturing / finalizing / ready / interrupted / cancelled / expired；有序定稿 JSON 用于拼接 transcript，不重复存两份正文；owner_token 用于条件写入，音频序号校验仍在连接内维护。只读接口将不存在于本进程存活集合的运行 owner 显示为 interrupted，不修改记录或自动调用模型；退出时尽力收束。过期正文目前在后续创建尝试时清理，定时清理与启动统一收束留在 Step 03，不能宣称已实现到期立即物理清除。
+现有 `InterviewTranscription` 继续管理完整 WAV 的分段任务，不改变其状态、45 秒超时和音频哈希幂等语义。Step 02 已交付 `InterviewVoiceAttempt` 与 `0016_interview_voice_attempt` 迁移：实际状态为 capturing / finalizing / ready / interrupted / cancelled / expired；有序定稿 JSON 用于拼接 transcript，不重复存两份正文；owner_token 用于条件写入，音频序号校验仍在连接内维护。只读接口将不存在于本进程存活集合的运行 owner 显示为 interrupted，不自动调用模型；退出时尽力收束。
+
+Step 03 在 lifespan 对外接收请求前将遗留实时运行记录写为 interrupted，错误码 voice_process_restarted；只限单 worker。随后每 60 秒按到期顺序分批清空正文，实时与分段各最多 200 条，保留 ID。关闭实时语音开关也维护草稿；数据库故障只记录脱敏提示，不自动迁移或识别。读取到期立即屏蔽正文，清理存在调度、积压和故障延迟。语音握手、客户端读取、供应商处理与状态守卫共用有界生命周期，错误后取消并回收其他协程；未就绪音频不接收。
 
 进程启动后将没有本进程存活 owner 的遗留运行尝试收束为 interrupted，保留定稿；应用 lifespan 退出时同样取消连接并尽力收束。此恢复策略依赖单 worker，扩为多进程前必须重新设计 owner 存活判断，不能直接沿用“本进程找不到就失效”。
 
@@ -248,7 +252,7 @@ ASR VAD 只拆分一份回答内的句子。应用结合最近 speech_started / 
 
 | 情况 | 保证 | 不保证 |
 | --- | --- | --- |
-| 当前页断线 | 保留已收到文字和本地有界原始音频，显示缺口 | 无缝续传供应商输入缓存 |
+| 当前页断线 | 保留已收到定稿，预览单独提示；只读恢复成功写入的部分 | 无缝续传供应商输入缓存、实时原音频重试；原音频重试目前仅在旧分段入口 |
 | 刷新 | 先读取原场次，再按已知 attempt_id 读取有效定稿 | 原始录音、未定稿片段、本页人工编辑的恢复 |
 | 服务器重启 | 已提交答案与已保存定稿保留；过期运行尝试标记 interrupted | 恢复原云端连接、自动重新识别或播报 |
 | 当前题变化 | 原 attempt 不应用于新题；提供复制或明确追加选择 | 静默把旧答发给新题 |
@@ -261,6 +265,14 @@ ASR VAD 只拆分一份回答内的句子。应用结合最近 speech_started / 
 同连接 playback_id 重放只回原状态。服务端进程内按 `(session_id, turn_id, text_hash, model, voice, format)` 合并正在合成的请求，并有界缓存已生成音频；重播优先本页 / 服务缓存。
 
 客户端重复收到 state 不自动播放。刷新、重连、缓存失效或服务重启后不会后台合成；用户明确重播时可能产生新费用。此处不承诺跨进程 exactly-once，也不为 TTS 新建持久化音频库。中断播放先停止本地，再取消网络和服务任务；已生成音频可能已计费。
+
+**Step 04 实际实现**：`GET /interviews/{session_id}/voice-playback?turn_id=...` 只读当前已保存的面试官问题，返回 signature / cached / sample_rate。播放使用现有 WS，`playback.start` 包含 playback_id、signature、allow_synthesis，不接受正文。缓存未命中且没有显式 allow_synthesis 时拒绝合成；前端在未命中时提示可能计费并确认。配置、问题和指纹不一致也拒绝。
+
+完整音频缓存最多 10 MiB、8 项，TTL 30 分钟；播放标识最多 256 个，进程内保留 30 分钟。同标识只回状态，显式重播新建标识并优先复用完整缓存；部分音频不缓存。全局一条连接覆盖 ASR 与 TTS，第二页返回占用提示，尚未实现多监听者共享合成流。进程重启清除音频缓存和播放标识。
+
+上游独立 inference WSS 先 run-task 并等待 task-started，之后发送当前问题、finish-task，继续读取音频直至 task-finished。依据 [CosyVoice 接入文档](https://help.aliyun.com/zh/model-studio/cosyvoice-websocket-api)、[客户端事件](https://help.aliyun.com/zh/model-studio/cosyvoice-client-events)及[服务端事件](https://help.aliyun.com/zh/model-studio/cosyvoice-server-events)。实现不调用 SDK 或增加依赖，现有 websockets 负责传输；供应商日志关闭，不记录问题正文和音频。
+
+浏览器将 PCM16 LE 单声道转换为 AudioBuffer，以 [AudioBufferSourceNode](https://developer.mozilla.org/en-US/docs/Web/API/AudioBufferSourceNode) 的 ended 事件确认顺序；合成完成后等待全部节点结束，再发 drained。服务端最多 12 块未确认音频，浏览器排队最多 4 秒。配置允许 16 / 24 kHz，实际格式与设备播放仍待验收。项目限制问题最多 2,000 字符、音频最多 120 秒；超限不会截改问题。暂停、切题、后台、断网、音频挂起和手动停止均取消本次播放，不自动继续。
 
 ## 8. 资源、并发与计费边界
 
@@ -331,4 +343,4 @@ ASR 只在确实聆听时存在，思考长停顿可主动停止并显式继续�
 
 每批同时交付前端和后端；只在实际需要时增加模块和迁移。回退通过关闭新语音入口，恢复原分段录音 / 浏览器手动朗读 / 文字；不能删除已保存的语音定稿或历史回答，不能让旧接口依赖新开关。
 
-建议后续验收围绕段替换与去重、尾句完整、断线与收费边界、SSE 回读、暂停 revision、旧连接失效、播放取消、180 秒补录、手机前台恢复。2026-12-02 已交付 Step 01–02，持久化与恢复范围以本文件 7.1 的实际实现说明为准。人工编辑和实时音频不持久化，自动播报 / 开麦 / 提交未实现。没有运行测试 / 构建 / 浏览器验证或迁移，也未操作线上服务器。
+建议后续验收围绕段替换与去重、尾句完整、断线与收费边界、SSE 回读、暂停 revision、旧连接失效、播放取消、180 秒补录、手机前台恢复。2026-12-02 已交付 Step 01–04，持久化与恢复范围以本文件 7.1 的实际实现说明为准，手动云端播报以 7.3 为准。人工编辑和实时音频不持久化，自动播报 / 开麦 / 提交未实现。没有运行测试 / 构建 / 浏览器验证或迁移，也未操作线上服务器。

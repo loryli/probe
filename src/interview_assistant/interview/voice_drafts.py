@@ -3,7 +3,7 @@
 import asyncio
 from datetime import datetime, timedelta
 from typing import Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, JsonValue
 from sqlalchemy import select, update
@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from interview_assistant.database import Database, utc_now
 from interview_assistant.interview.errors import InterviewError
-from interview_assistant.interview.models import InterviewSession, InterviewVoiceAttempt
+from interview_assistant.interview.models import InterviewSession, InterviewTranscription, InterviewVoiceAttempt
 from interview_assistant.interview.voice_providers import VoiceFailure
 
 RUNNING = ("capturing", "finalizing")
@@ -44,6 +44,44 @@ class VoiceDraftStore:
     def __init__(self, database: Database, owners: set[str]) -> None:
         self.database, self.owners = database, owners
 
+    async def maintain(self, *, recover_orphans: bool = False) -> None:
+        """启动时收束遗留任务；周期清理只处理过期正文，不重新识别。"""
+        now = utc_now()
+        async with asyncio.timeout(5), self.database.sessions() as db, db.begin():
+            if recover_orphans:
+                # 仅在 lifespan 对外接收请求之前执行；限单 worker。
+                await db.execute(update(InterviewVoiceAttempt).where(
+                    InterviewVoiceAttempt.status.in_(RUNNING),
+                ).values(status="interrupted", error_code="voice_process_restarted", updated_at=now))
+            ids = list(await db.scalars(select(InterviewVoiceAttempt.id).where(
+                InterviewVoiceAttempt.expires_at <= now,
+                InterviewVoiceAttempt.status != "expired",
+            ).order_by(InterviewVoiceAttempt.expires_at).limit(200)))
+            if ids:
+                await db.execute(update(InterviewVoiceAttempt).where(
+                    InterviewVoiceAttempt.id.in_(ids), InterviewVoiceAttempt.expires_at <= now,
+                ).values(status="expired", segments_json=[], error_code="voice_draft_expired", updated_at=now))
+            # 旧分段转写保持原状态/幂等语义，只清除到期文字。
+            legacy_ids = list(await db.scalars(select(InterviewTranscription.request_id).where(
+                InterviewTranscription.expires_at <= now,
+                InterviewTranscription.transcript.is_not(None),
+            ).order_by(InterviewTranscription.expires_at).limit(200)))
+            if legacy_ids:
+                await db.execute(update(InterviewTranscription).where(
+                    InterviewTranscription.request_id.in_(legacy_ids),
+                    InterviewTranscription.expires_at <= now,
+                ).values(transcript=None))
+
+    async def require_open(self, attempt_id: str, owner: str, *, allow_ready: bool = False) -> None:
+        async with asyncio.timeout(3), self.database.sessions() as db:
+            row = (await db.execute(select(
+                InterviewVoiceAttempt.status, InterviewVoiceAttempt.expires_at,
+            ).where(InterviewVoiceAttempt.id == attempt_id,
+                    InterviewVoiceAttempt.owner_token == owner))).first()
+        allowed = (*RUNNING, "ready") if allow_ready else RUNNING
+        if row is None or row.status not in allowed or row.expires_at <= utc_now():
+            raise VoiceFailure("voice_draft_closed", "这次语音已丢弃、关闭或过期，采集已停止。")
+
     def view(self, row: InterviewVoiceAttempt, current_turn: str | None) -> VoiceDraftRead:
         status = row.status
         code = row.error_code
@@ -67,11 +105,6 @@ class VoiceDraftStore:
         now = utc_now()
         try:
             async with asyncio.timeout(3), self.database.sessions() as db, db.begin():
-                # 清除过期正文但保留 ID，过期 ID 也不能再触发收费识别。
-                await db.execute(update(InterviewVoiceAttempt).where(
-                    InterviewVoiceAttempt.expires_at <= now,
-                    InterviewVoiceAttempt.status != "expired",
-                ).values(status="expired", segments_json=[], error_code="voice_draft_expired"))
                 db.add(InterviewVoiceAttempt(
                     id=attempt_id, session_id=session_id, turn_id=turn_id, owner_token=owner,
                     status="capturing", segments_json=[], error_code=None,
@@ -132,11 +165,37 @@ class VoiceDraftStore:
             ).order_by(InterviewVoiceAttempt.created_at.desc(), InterviewVoiceAttempt.id).limit(20))
             return VoiceDraftList(items=[self.view(row, turn_id) for row in rows])
 
-    async def discard(self, session_id: str, attempt_id: str) -> None:
-        async with asyncio.timeout(3), self.database.sessions() as db, db.begin():
-            row = await db.get(InterviewVoiceAttempt, attempt_id)
-            if row is None or row.session_id != session_id:
-                raise InterviewError("voice_draft_not_found", "未找到这份语音草稿。", 404)
-            # 保留唯一标识；撤销后迟到的定稿无法重新写入。
-            row.status, row.segments_json = "cancelled", []
-            row.error_code, row.updated_at = None, utc_now()
+    async def discard(self, session_id: str, attempt_id: str, turn_id: str | None = None) -> None:
+        now = utc_now()
+        try:
+            async with asyncio.timeout(3), self.database.sessions() as db, db.begin():
+                row = await db.get(InterviewVoiceAttempt, attempt_id)
+                if row is None and turn_id is not None:
+                    session = await db.get(InterviewSession, session_id)
+                    if session is None or session.current_turn_id != turn_id or session.status == "completed":
+                        raise InterviewError("voice_turn_changed", "当前题已变化，请重新读取本场状态。", 409)
+                    # 连接尚在启动时先写取消标识，迟到 start 只能读到 cancelled。
+                    row = InterviewVoiceAttempt(
+                        id=attempt_id, session_id=session_id, turn_id=turn_id,
+                        owner_token=str(uuid4()), status="cancelled", segments_json=[],
+                        error_code=None, created_at=now, updated_at=now, expires_at=now + DRAFT_TTL,
+                    )
+                    db.add(row)
+                if row is None or row.session_id != session_id or (turn_id is not None and row.turn_id != turn_id):
+                    raise InterviewError("voice_draft_not_found", "未找到这份语音草稿。", 404)
+                # 保留唯一标识；撤销后迟到的定稿无法重新写入。
+                row.status, row.segments_json = "cancelled", []
+                row.error_code, row.updated_at = None, now
+        except IntegrityError:
+            # 并发 start 抢先创建时，改为取消它；不调用供应商、不删除幂等键。
+            async with asyncio.timeout(3), self.database.sessions() as db, db.begin():
+                statement = update(InterviewVoiceAttempt).where(
+                    InterviewVoiceAttempt.id == attempt_id, InterviewVoiceAttempt.session_id == session_id,
+                )
+                if turn_id is not None:
+                    statement = statement.where(InterviewVoiceAttempt.turn_id == turn_id)
+                result = await db.execute(statement.values(
+                    status="cancelled", segments_json=[], error_code=None, updated_at=now,
+                ))
+                if result.rowcount != 1:
+                    raise InterviewError("voice_draft_not_found", "未找到这份语音草稿。", 404) from None
