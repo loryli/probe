@@ -1,0 +1,378 @@
+"""单 worker、当前题范围内的实时字幕；不创建或提交面试回答。"""
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import logging
+import time
+from typing import Any, Literal, cast
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
+from interview_assistant.config import Settings
+from interview_assistant.database import Database
+from interview_assistant.interview.models import InterviewSession
+from interview_assistant.interview.voice_providers import RealtimeASR, VoiceFailure, connect_asr
+
+router = APIRouter(prefix="/interviews", tags=["interview-voice"])
+logger = logging.getLogger(__name__)
+MAX_CHARS = 8_000
+MAX_PCM = 180 * 16_000 * 2
+
+
+class VoiceCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    v: Literal[1]
+    type: Literal["input.start", "input.audio", "input.finish", "input.cancel", "ping", "pong"]
+    event_id: UUID
+    turn_id: UUID
+    attempt_id: UUID | None = None
+    seq: int | None = Field(default=None, ge=1)
+    audio: str | None = Field(default=None, max_length=21_848)
+    last_seq: int | None = Field(default=None, ge=0)
+    reason: Literal["user", "limit", "pause", "hidden"] | None = None
+
+    @model_validator(mode="after")
+    def command_fields(self) -> "VoiceCommand":
+        extra = self.model_fields_set - {"v", "type", "event_id", "turn_id", "attempt_id"}
+        allowed = {
+            "input.audio": {"seq", "audio"}, "input.finish": {"last_seq", "reason"},
+        }.get(self.type, set())
+        if extra - allowed or (self.type.startswith("input.") and self.attempt_id is None):
+            raise ValueError("invalid voice command")
+        if self.type == "input.audio" and (self.seq is None or not self.audio):
+            raise ValueError("audio and seq are required")
+        if self.type == "input.finish" and self.last_seq is None:
+            raise ValueError("last_seq is required")
+        return self
+
+
+class VoiceRuntime:
+    """有限进程内占用与尝试标识；刷新恢复和持久化在 Step 02 加入。"""
+
+    def __init__(self) -> None:
+        self.active: set[asyncio.Task[Any]] = set()
+        self.attempts: dict[str, float] = {}
+
+    def claim(self) -> bool:
+        task = asyncio.current_task()
+        if task is None or self.active:
+            return False
+        self.active.add(task)
+        return True
+
+    def remember(self, attempt_id: str) -> None:
+        now = time.monotonic()
+        self.attempts = {key: expiry for key, expiry in self.attempts.items() if expiry > now}
+        if attempt_id in self.attempts:
+            raise VoiceFailure("voice_attempt_used", "这次录音已启动过，请核对本页草稿或明确重新录音。")
+        if len(self.attempts) >= 256:
+            raise VoiceFailure("voice_rate_limited", "本时段语音尝试较多，请稍后再试或使用文字。")
+        self.attempts[attempt_id] = now + 1800
+
+    async def close(self) -> None:
+        tasks = tuple(self.active)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class VoiceConnection:
+    def __init__(
+        self, ws: WebSocket, database: Database, settings: Settings,
+        session_id: str, turn_id: str, connection_id: str, runtime: VoiceRuntime,
+    ) -> None:
+        self.ws, self.database, self.settings = ws, database, settings
+        self.session_id, self.turn_id, self.connection_id = session_id, turn_id, connection_id
+        self.runtime = runtime
+        self.outgoing: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=32)
+        self.attempt_id = ""
+        self.provider: RealtimeASR | None = None
+        self.started = 0.0
+        self.finishing = 0.0
+        self.last_client = time.monotonic()
+        self.last_seq = 0
+        self.total_bytes = 0
+        self.hashes: dict[int, str] = {}
+        self.order: list[str] = []
+        self.segments: dict[str, str | None] = {}
+        self.reason = "user"
+        self.frames_at = time.monotonic()
+        self.frame_count = 0
+        self.first_audio_at = 0.0
+        self.first_text_ms: int | None = None
+        self.input_lock = asyncio.Lock()
+
+    def event(self, kind: str, **fields: object) -> dict[str, object]:
+        return {
+            "v": 1, "type": kind, "event_id": str(uuid4()), "turn_id": self.turn_id,
+            "connection_id": self.connection_id, "attempt_id": self.attempt_id, **fields,
+        }
+
+    async def emit(self, kind: str, **fields: object) -> None:
+        await asyncio.wait_for(self.outgoing.put(self.event(kind, **fields)), timeout=1)
+
+    async def require_turn(self) -> None:
+        async with asyncio.timeout(3), self.database.sessions() as db:
+            row = (await db.execute(select(
+                InterviewSession.status, InterviewSession.current_turn_id,
+            ).where(InterviewSession.id == self.session_id))).first()
+        if row is None or row.status != "active" or row.current_turn_id != self.turn_id:
+            raise VoiceFailure("voice_turn_changed", "场次已暂停、结束或当前题变化，请核对保留的字幕。")
+
+    async def receive(self) -> VoiceCommand:
+        message = await asyncio.wait_for(self.ws.receive(), timeout=45)
+        if message["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(message.get("code", 1000))
+        raw = message.get("text")
+        if not isinstance(raw, str) or len(raw) > 24_000:
+            raise VoiceFailure("voice_invalid_frame", "语音消息格式或大小不符合要求。")
+        now = time.monotonic()
+        if now - self.frames_at >= 1:
+            self.frames_at, self.frame_count = now, 0
+        self.frame_count += 1
+        if self.frame_count > 35:
+            raise VoiceFailure("voice_rate_limited", "语音发送过快，录音已停止，请核对字幕。")
+        try:
+            command = VoiceCommand.model_validate_json(raw)
+        except ValidationError:
+            raise VoiceFailure("voice_invalid_frame", "语音消息不符合当前协议。") from None
+        if str(command.turn_id) != self.turn_id:
+            raise VoiceFailure("voice_turn_changed", "录音不属于当前题。")
+        self.last_client = now
+        return command
+
+    async def send_loop(self) -> None:
+        while True:
+            message = await self.outgoing.get()
+            try:
+                await asyncio.wait_for(self.ws.send_json(message), timeout=3)
+            finally:
+                self.outgoing.task_done()
+
+    async def finish(self, reason: str) -> None:
+        async with self.input_lock:
+            if not self.finishing:
+                self.reason = reason
+                self.finishing = time.monotonic()
+                assert self.provider is not None
+                await self.require_turn()
+                await self.provider.send("session.finish")
+
+    async def client_loop(self) -> None:
+        assert self.provider is not None
+        while True:
+            command = await self.receive()
+            if command.type in {"ping", "pong"}:
+                if command.type == "ping":
+                    await self.emit("pong")
+                continue
+            if str(command.attempt_id) != self.attempt_id:
+                raise VoiceFailure("voice_attempt_conflict", "录音标识与当前连接不一致。")
+            if command.type == "input.start":
+                await self.emit("input.status", status="finalizing" if self.finishing else "capturing")
+            elif command.type == "input.cancel":
+                await self.emit("voice.closed", reason="cancelled")
+                return
+            elif command.type == "input.finish":
+                if command.last_seq != self.last_seq:
+                    raise VoiceFailure("voice_audio_gap", "录音片段未收齐，请核对已定稿字幕。")
+                await self.finish(command.reason or "user")
+            elif command.type == "input.audio":
+                if self.finishing:
+                    raise VoiceFailure("voice_audio_closed", "录音已停止，未接收之后的音频。")
+                assert command.seq is not None and command.audio is not None
+                try:
+                    pcm = base64.b64decode(command.audio, validate=True)
+                except (ValueError, binascii.Error):
+                    raise VoiceFailure("voice_invalid_audio", "音频编码无效。") from None
+                if not pcm or len(pcm) % 2 or len(pcm) > 16_384:
+                    raise VoiceFailure("voice_invalid_audio", "音频片段格式或大小不符合要求。")
+                digest = hashlib.sha256(pcm).hexdigest()
+                if command.seq <= self.last_seq and self.hashes.get(command.seq) == digest:
+                    continue
+                if command.seq != self.last_seq + 1:
+                    raise VoiceFailure("voice_audio_gap", "录音片段冲突或缺失，请核对字幕。")
+                self.total_bytes += len(pcm)
+                allowed_bytes = (time.monotonic() - self.started + 3) * 32_000
+                if self.total_bytes > min(MAX_PCM, allowed_bytes):
+                    raise VoiceFailure("voice_audio_limit", "录音超出时长或发送缓冲限制，请核对字幕。")
+                async with self.input_lock:
+                    if self.finishing:
+                        raise VoiceFailure("voice_audio_closed", "录音已停止。")
+                    if not self.first_audio_at:
+                        self.first_audio_at = time.monotonic()
+                    await self.provider.send("input_audio_buffer.append", audio=command.audio)
+                self.last_seq = command.seq
+                self.hashes[command.seq] = digest
+                if self.last_seq % 10 == 0:
+                    await self.emit("input.received", seq=self.last_seq)
+
+    def add_segment(self, item_id: object, previous: object = None) -> str:
+        if not isinstance(item_id, str) or not item_id or len(item_id) > 150:
+            raise VoiceFailure("voice_provider_protocol", "语音段标识无效。")
+        if item_id not in self.segments:
+            if len(self.order) >= 128:
+                raise VoiceFailure("voice_text_limit", "本次录音段落过多，请先核对文字。")
+            self.segments[item_id] = None
+            self.order.append(item_id)
+        if isinstance(previous, str) and previous != item_id and previous in self.order:
+            self.order.remove(item_id)
+            self.order.insert(self.order.index(previous) + 1, item_id)
+        return item_id
+
+    async def provider_loop(self) -> None:
+        assert self.provider is not None
+        while True:
+            event = await self.provider.receive()
+            kind = event.get("type")
+            if kind in {"conversation.item.created", "input_audio_buffer.committed"}:
+                item = event.get("item") or {}
+                self.add_segment(event.get("item_id") or item.get("id"), event.get("previous_item_id"))
+            elif kind in {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"}:
+                await self.emit("input.speech_started" if kind.endswith("started") else "input.speech_stopped")
+            elif kind in {
+                "conversation.item.input_audio_transcription.text",
+                "conversation.item.input_audio_transcription.completed",
+            }:
+                item_id = self.add_segment(event.get("item_id"))
+                final = kind.endswith(".completed")
+                if final:
+                    text = event.get("transcript")
+                else:
+                    prefix, suffix = event.get("text", ""), event.get("stash", "")
+                    if not isinstance(prefix, str) or not isinstance(suffix, str):
+                        raise VoiceFailure("voice_provider_protocol", "语音预览文本格式无效。")
+                    text = prefix + suffix
+                if not isinstance(text, str) or len(text) > MAX_CHARS:
+                    raise VoiceFailure("voice_text_limit", "识别文字超出上限，请核对后使用。")
+                if text and self.first_text_ms is None and self.first_audio_at:
+                    self.first_text_ms = int((time.monotonic() - self.first_audio_at) * 1000)
+                if final:
+                    self.segments[item_id] = text
+                    if len("\n".join(value or "" for value in self.segments.values())) > MAX_CHARS:
+                        raise VoiceFailure("voice_text_limit", "识别文字超出回答上限。")
+                elif self.segments[item_id] is not None:
+                    continue
+                await self.emit(
+                    "segment.final" if final else "transcript.preview",
+                    segment_id=item_id, segment_order=list(self.order), text=text,
+                )
+            elif kind == "session.finished":
+                if not self.finishing or any(value is None for value in self.segments.values()):
+                    raise VoiceFailure("voice_incomplete", "识别未完整结束，请核对已定稿文字。")
+                text = "\n".join(self.segments[item] or "" for item in self.order).strip()
+                if not text:
+                    raise VoiceFailure("voice_empty", "没有识别到可用文字，可以重录或继续打字。")
+                await self.emit("input.finalized", text=text, reason=self.reason)
+                logger.info(
+                    "Voice completed; attempt_id=%s audio_bytes=%d elapsed_ms=%d first_text_ms=%s",
+                    self.attempt_id, self.total_bytes, int((time.monotonic() - self.started) * 1000),
+                    self.first_text_ms,
+                )
+                return
+
+    async def guard_loop(self) -> None:
+        while True:
+            await asyncio.sleep(1)
+            await self.require_turn()
+            now = time.monotonic()
+            if now - self.last_client > 45:
+                raise VoiceFailure("voice_connection_timeout", "语音连接已中断，请核对本页字幕。")
+            if self.finishing and now - self.finishing > 5:
+                raise VoiceFailure("voice_finalize_timeout", "尾句识别超时，已定稿文字仍保留在本页。")
+            if not self.finishing and now - self.started > 183:
+                await self.finish("limit")
+
+    async def relay(self) -> None:
+        tasks = [asyncio.create_task(method()) for method in (
+            self.send_loop, self.client_loop, self.provider_loop, self.guard_loop,
+        )]
+        try:
+            async with asyncio.timeout(195):
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+                await asyncio.wait_for(self.outgoing.join(), timeout=3)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def run(self) -> None:
+        await self.ws.accept()
+        try:
+            command = await asyncio.wait_for(self.receive(), timeout=10)
+            if command.type != "input.start" or command.attempt_id is None:
+                raise VoiceFailure("voice_start_required", "请先明确开始录音。")
+            self.attempt_id = str(command.attempt_id)
+            await self.require_turn()
+            self.runtime.remember(self.attempt_id)
+            logger.info("Voice provider starting; attempt_id=%s", self.attempt_id)
+            async with connect_asr(self.settings) as provider:
+                self.provider = provider
+                await self.require_turn()
+                self.started = time.monotonic()
+                await self.emit("input.ready")
+                await self.relay()
+        except WebSocketDisconnect:
+            pass
+        except Exception as error:
+            if isinstance(error, VoiceFailure):
+                failure = error
+            elif isinstance(error, TimeoutError):
+                failure = VoiceFailure("voice_timeout", "语音连接或收尾超时，请核对字幕后继续。")
+            else:
+                failure = VoiceFailure("voice_unavailable", "实时识别中断，可核对字幕或使用分段转写。")
+            logger.warning("Voice stopped; attempt_id=%s code=%s", self.attempt_id, failure.code)
+            try:
+                await asyncio.wait_for(self.ws.send_json(self.event(
+                    "voice.error", code=failure.code, message=failure.message,
+                )), timeout=2)
+            except (RuntimeError, WebSocketDisconnect, OSError, TimeoutError):
+                pass
+        finally:
+            try:
+                await self.ws.close()
+            except (RuntimeError, WebSocketDisconnect, OSError):
+                pass
+
+
+@router.websocket("/{session_id}/voice")
+async def voice_socket(
+    websocket: WebSocket, session_id: UUID, turn_id: UUID, connection_id: UUID,
+) -> None:
+    settings = cast(Settings, websocket.app.state.settings)
+    database = cast(Database | None, websocket.app.state.database)
+    runtime = cast(VoiceRuntime, websocket.app.state.voice_runtime)
+    if (not settings.voice_realtime_configured or database is None
+            or websocket.headers.get("origin") not in settings.resolved_voice_origins):
+        await websocket.close(code=1008)
+        return
+    connection = VoiceConnection(
+        websocket, database, settings, str(session_id), str(turn_id), str(connection_id), runtime,
+    )
+    try:
+        await connection.require_turn()
+    except (VoiceFailure, SQLAlchemyError, TimeoutError):
+        await websocket.close(code=1008)
+        return
+    if not runtime.claim():
+        await websocket.accept()
+        await websocket.send_json(connection.event(
+            "voice.error", code="voice_busy", message="已有语音连接在使用，请先停止原录音后再试。",
+        ))
+        await websocket.close(code=1008)
+        return
+    try:
+        await connection.run()
+    finally:
+        task = asyncio.current_task()
+        if task is not None:
+            runtime.active.discard(task)

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import VoiceAnswer from '../components/VoiceAnswer.vue'
+import RealtimeVoicePanel from '../components/RealtimeVoicePanel.vue'
 import ObjectiveProbePoints from '../components/ObjectiveProbePoints.vue'
 import { useInterview } from '../composables/useInterview'
 import { useQuestionPlayback } from '../composables/useQuestionPlayback'
@@ -18,6 +19,16 @@ const planChoice = ref<HTMLSelectElement | null>(null)
 const answerEditor = ref<HTMLTextAreaElement | null>(null)
 const microphoneActive = ref(false)
 const recordingPreviewActive = ref(false)
+const voiceMode = ref<'segment' | 'realtime'>('segment')
+function switchVoiceMode(mode: 'segment' | 'realtime') {
+  if (voiceMode.value === mode) return
+  if (interview.voiceDraftActive.value
+    && !window.confirm('切换会停止录音并放弃尚未使用的语音草稿，继续吗？')) return
+  microphoneActive.value = false
+  recordingPreviewActive.value = false
+  interview.voiceDraftActive.value = false
+  voiceMode.value = mode
+}
 const playback = useQuestionPlayback(() => {
   const question = interview.currentQuestion.value
   const session = interview.session.value
@@ -333,7 +344,19 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
               </div>
             </div>
             <p v-if="playback.error.value" class="playback-notice" role="status">{{ playback.error.value }}</p>
-            <VoiceAnswer :key="`${interview.session.value.id}:${interview.currentQuestion.value.id}`"
+            <div v-if="interview.options.value?.voice_realtime_configured" class="voice-mode-picker" role="group" aria-label="语音输入方式">
+              <button type="button" :aria-pressed="voiceMode === 'segment'" :disabled="!interview.canAnswer.value"
+                @click="switchVoiceMode('segment')">分段录音</button>
+              <button type="button" :aria-pressed="voiceMode === 'realtime'" :disabled="!interview.canAnswer.value"
+                @click="switchVoiceMode('realtime')">实时字幕 · 试用</button>
+            </div>
+            <RealtimeVoicePanel v-if="voiceMode === 'realtime' && interview.options.value?.voice_realtime_configured"
+              :key="`live:${interview.session.value.id}:${interview.currentQuestion.value.id}`"
+              :session-id="interview.session.value.id" :turn-id="interview.currentQuestion.value.id"
+              :answer="interview.answer.value" :disabled="!interview.canAnswer.value"
+              @draft-active="interview.voiceDraftActive.value = $event"
+              @microphone-active="microphoneActive = $event" @apply="useVoiceDraft" />
+            <VoiceAnswer v-else :key="`${interview.session.value.id}:${interview.currentQuestion.value.id}`"
               :session-id="interview.session.value.id" :turn-id="interview.currentQuestion.value.id"
               :answer="interview.answer.value" :disabled="!interview.canAnswer.value"
               :configured="interview.options.value?.voice_transcription_configured"

@@ -15,7 +15,7 @@ Environment=XDG_CACHE_HOME=/opt/probe/.cache
 Environment=OMP_NUM_THREADS=1
 ExecStartPre=/usr/bin/test -f /opt/probe/.env
 ExecStartPre=/usr/bin/test -f /opt/probe/frontend/dist/index.html
-ExecStart=/opt/probe/.venv/bin/python -m uvicorn interview_assistant.main:create_app --factory --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1 --no-access-log
+ExecStart=/opt/probe/.venv/bin/python -m uvicorn interview_assistant.main:create_app --factory --host 127.0.0.1 --port 8000 --workers 1 --ws websockets --ws-max-size 32768 --ws-max-queue 8 --proxy-headers --forwarded-allow-ips 127.0.0.1 --no-access-log
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=60

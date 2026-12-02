@@ -1,5 +1,35 @@
 # 个人 AI 面试助手
 
+2026-12-02 语音 Step 01 已开发，待用户启动验收：练习页新增可选「实时字幕 · 试用」，支持边说边显示、手动停止、编辑候选并明确追加到回答框。仍需点击既有「提交回答」，不自动提交。当前实时草稿只在本页保留，刷新后不恢复；持久化恢复、云端播报和连续问答分别留在后续步骤。未运行测试、构建、类型 / 静态检查、浏览器验证、迁移或真实模型调用，未部署。进度见 [语音 Stepmap](docs/voice/STEPMAP.md)。
+
+### 启用本地实时字幕
+
+本批新增 `websockets==15.0.1`，已同步依赖声明和 constraints，未经安装验证。由用户执行：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -c constraints.txt -e .
+```
+
+在已有 `.env` 中保留 Qwen API Key，增加以下配置并重启后端（地址须与密钥所在地域一致）：
+
+```dotenv
+INTERVIEW_VOICE_ENABLED=true
+INTERVIEW_VOICE_ASR_MODEL=qwen3-asr-flash-realtime
+INTERVIEW_VOICE_ASR_WS_URL=wss://dashscope.aliyuncs.com/api-ws/v1/realtime
+```
+
+上例为仍使用公共北京域名的账号；优先使用控制台给出的 `wss://你的WorkspaceId.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime`。不要附加 model 查询参数，也不从原 HTTP 地址改协议推导。模型需在对应账号开通，不需要另填文本模型名称。local 默认允许 localhost / 127.0.0.1 的 5173、8000 端口来源；production 还需明确配置 `INTERVIEW_VOICE_ALLOWED_ORIGINS=["https://你的站点"]`，并继续通过现有认证网关访问。
+
+实时字幕推荐使用下面的后端启动参数，在协议层限制 WS 帧大小和队列，避免大消息在应用校验前占用过多内存；systemd 模板同步了相同限制，但未部署：
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn interview_assistant.main:create_app --factory --reload --ws websockets --ws-max-size 32768 --ws-max-queue 8
+```
+
+在另一个终端运行 `cd frontend`、`npm run dev`；访问 <http://127.0.0.1:5173/interviews>，开始一场练习后在回答框上方选择「实时字幕 · 试用」。点击开始 → 口述 → 我答完了，核对文字 → 使用 / 追加到回答框 → 提交回答。本地可用不代表手机公网录音可用；手机仍需可信 HTTPS，本批不启动服务器。
+
+转写断线会停止录音，已定稿部分留在本页，未定稿片段单独展示；不会自动重连或收费重试。使用不完整文字需明确核对，取消 / 切换输入方式前会提示丢弃草稿。单次 3 分钟上限只停止采集，不结束面试。原分段录音、浏览器手动朗读和文字入口保留。
+
 2026-11-25 第四批效果对比：`tools/interview_metrics.py` 已跑完 2 场同计划、同简历版本的真实样本（各 19 轮）。按证据账本判定，6 个项目目标中每场只有 1–2 个达成「必填考察点都有逐字引用」，其余明确留缺口；追问 9 次分布均匀、无重复提问、平均决策 6.6–8.0 秒。`证据达标` 口径取代了原来的「目标完成」——运行时 `covered` 只表示该目标问完了。跑样本时另修掉 5 处只在真实调用中暴露的缺陷：模型复盘引用未定义常量必 500、逐轮分析 1200 输出上限导致半数截断、模型连接抖动不做重试、报告统计与指标工具都把「问完」算成「达标」。详见 [提问质量优化](docs/08-Planner与面试提问质量优化.md)。
 
 2026-11-25 第二批提问质量开发：新生成的项目计划增加考察点和切换条件；项目首问之后按回答动态追问，统一消耗额度，跨轮引用约束技术覆盖判定。计划页可展开考察点，练习辅助区可查看证据并定位回答。旧计划/场次保持 legacy 推进策略，新提问策略需重新生成并确认计划后开始新场次。新一批还支持按岗位与方向推荐题目、确认前停用或恢复目标并重算预算。历史记忆默认不采用，详见提问质量优化文档。仅扩展既有 JSON，无数据库迁移；全量 95 条 pytest 用例通过，构建与浏览器验证未运行，未部署。详细边界见 [提问质量优化](docs/08-Planner与面试提问质量优化.md)。

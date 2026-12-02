@@ -17,6 +17,7 @@ from interview_assistant.database import Database
 from interview_assistant.interview.router import interview_error_handler
 from interview_assistant.interview.router import router as interview_router
 from interview_assistant.interview.service import InterviewError
+from interview_assistant.interview.voice import VoiceRuntime, router as voice_router
 from interview_assistant.logging_config import configure_logging
 from interview_assistant.materials.router import material_error_handler
 from interview_assistant.materials.parse_router import router as parse_router
@@ -50,6 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             logger.info("Application started; database_configured=%s", database is not None)
             yield
         finally:
+            await app.state.voice_runtime.close()
             if database is not None:
                 await database.close()
             app.state.database = None
@@ -63,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.database = None
+    app.state.voice_runtime = VoiceRuntime()
     app.include_router(health_router)
     app.include_router(question_router)
     app.include_router(category_router)
@@ -72,6 +75,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(parse_router)
     app.include_router(planner_router)
     app.include_router(interview_router)
+    app.include_router(voice_router)
     app.add_exception_handler(QuestionBankError, question_error_handler)
     app.add_exception_handler(ImportProblem, import_error_handler)
     app.add_exception_handler(MaterialError, material_error_handler)

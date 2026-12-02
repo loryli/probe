@@ -484,6 +484,7 @@ class SessionOptions(BaseModel):
     plans: list[PlanOption]
     model: dict[str, object]
     voice_transcription_configured: bool = False
+    voice_realtime_configured: bool = False
 
 
 class ReportCreate(InputModel):

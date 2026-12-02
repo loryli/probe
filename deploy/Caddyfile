@@ -31,6 +31,13 @@ https://{$PROBE_DOMAIN} {
 		}
 		respond @foreignOrigin "Origin denied" 403
 
+		# WebSocket 握手为 GET，不能只依赖上方写请求保护。
+		@foreignVoiceOrigin {
+			path /interviews/*/voice
+			not header Origin https://{$PROBE_DOMAIN}
+		}
+		respond @foreignVoiceOrigin "Voice origin denied" 403
+
 		reverse_proxy 127.0.0.1:8000 {
 			header_up -Authorization
 			# SSE 即时发送，不缓冲面试事件，也不配置模型请求重试。

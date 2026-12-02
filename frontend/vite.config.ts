@@ -13,7 +13,7 @@ export default defineConfig(({ command }) => ({
     port: 5173,
     strictPort: true,
     proxy: {
-      '/interviews': 'http://127.0.0.1:8000',
+      '/interviews': { target: 'http://127.0.0.1:8000', ws: true },
       '/interview-plans': 'http://127.0.0.1:8000',
       '/materials': 'http://127.0.0.1:8000',
       '/question-bank': 'http://127.0.0.1:8000',
