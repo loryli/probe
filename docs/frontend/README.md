@@ -2,6 +2,8 @@
 
 本文件是前端技术、目录与视觉的唯一方案入口。业务不变量见 [BUSINESS_RULES.md](BUSINESS_RULES.md)，项目运行说明见 [根目录 README](../../README.md)。旧原生页面和旧视觉设计已删除，历史决策通过 Git 查阅。
 
+2026-12-04 新一轮重设计的已确认需求、目标交互与待实施缺口见 [桌面端重设计方案](REDESIGN_SPEC.md)，可点击体验 [交互原型](prototype.html)。新方案优先电脑端面试与按原分类、原题序复习；本文件下方继续记录现有实现，原型确认前不迁移框架或替换业务页面。
+
 ## 技术与运行
 
 - Vue 3 Composition API、TypeScript、Vite、Vue Router；当前不引入全局状态库、服务端渲染或重型组件平台。
