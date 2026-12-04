@@ -35,7 +35,7 @@ class PdfText:
 
 @lru_cache(maxsize=1)
 def _engine(model_dir: str) -> Any:
-    from rapidocr import EngineType, RapidOCR
+    from rapidocr import EngineType, ModelType, RapidOCR
 
     params: dict[str, Any] = {
         "Global.model_root_dir": model_dir,
@@ -43,16 +43,10 @@ def _engine(model_dir: str) -> Any:
         # 必须与下方 4200px 渲染上限一致：只要压缩整页，灰色小字（如技术栈行）就会跌破检测下限。
         "Global.max_side_len": 4200,
         "Det.engine_type": EngineType.ONNXRUNTIME,
+        "Det.model_type": ModelType.MEDIUM,
         "Cls.engine_type": EngineType.ONNXRUNTIME,
         "Rec.engine_type": EngineType.ONNXRUNTIME,
     }
-    try:
-        from rapidocr.utils.typings import ModelType
-
-        params["Det.model_type"] = ModelType.MEDIUM
-    except ImportError:
-        # 旧版 rapidocr 无此枚举：退回默认检测模型，行为同 v3（仍保留 300 DPI 与输入上限放宽）。
-        pass
     Path(model_dir).mkdir(parents=True, exist_ok=True)
     return RapidOCR(params=params)
 
@@ -123,10 +117,10 @@ def _recognize_page(content: bytes, index: int, model_dir: Path) -> tuple[str, b
                         stage = "recognition"
                         result = engine(bitmap.to_numpy())
                         stage = "result"
-                        texts = getattr(result, "txts", None)
-                        scores = getattr(result, "scores", None)
+                        texts = result.txts
+                        scores = result.scores
                         text = layout_ocr_text(
-                            [str(item) for item in texts], getattr(result, "boxes", None)
+                            list(texts), result.boxes
                         ) if texts is not None else ""
                         uncertain = scores is not None and any(float(score) < 0.75 for score in scores)
                         return text, uncertain

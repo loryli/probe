@@ -48,7 +48,6 @@ class LiveStream:
     running: bool = False
     done: bool = False
     snapshot: SessionRead | None = None
-    error: ModelError | None = None
 
     def write(self, piece: str) -> None:
         self.text += piece
@@ -68,11 +67,7 @@ class StreamBroker:
         if live is None:
             live = LiveStream()
             self._live[key] = live
-            try:
-                loop = asyncio.get_running_loop()
-                loop.call_later(LIVE_TTL_SEC, self._expire, key)
-            except RuntimeError:
-                pass
+            asyncio.get_running_loop().call_later(LIVE_TTL_SEC, self._expire, key)
         return live
 
     def _expire(self, key: str) -> None:

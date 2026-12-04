@@ -1,0 +1,52 @@
+/* 独立语音工作区；文字页继续使用已有会话布局。 */
+.interview-conversation { min-width: 0; flex: 1; }
+.voice-interview-page.has-live-session .workspace-frame { grid-template-columns: minmax(0, 1fr); }
+.voice-interview-page .main-stage.has-session { padding-inline: clamp(20px, 6vw, 80px); }
+.voice-interview-page .stage-actions { flex-wrap: wrap; justify-content: flex-end; }
+.voice-session-summary { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.voice-stage { width: 100%; max-width: 860px; margin-inline: auto; }
+.voice-current-question { padding-block: clamp(24px, 5vh, 52px) 24px; }
+.voice-current-question h2 {
+  margin: 14px 0;
+  font-size: clamp(22px, 2.7vw, 32px);
+  font-weight: 600;
+  line-height: 1.65;
+  letter-spacing: -0.02em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.voice-stage-hint { margin: 12px 0 0; color: var(--muted); font-size: 13px; line-height: 1.8; }
+.voice-stage .realtime-voice { border-top: 1px solid var(--line); padding-block: 20px; }
+.voice-stage .realtime-transcript { padding: 16px; border-left: 2px solid var(--accent-text); background: var(--surface-rail); }
+.voice-configuration-note { padding: 10px 12px; color: var(--danger); background: var(--danger-soft); font-size: 12px; line-height: 1.8; }
+.voice-backup { padding: 16px; border: 1px solid var(--line); border-radius: 8px; }
+.voice-backup-actions { margin-block: 12px; }
+.voice-playback-tools { margin-block: 12px; color: var(--muted); font-size: 13px; }
+.voice-playback-tools > summary { margin-bottom: 8px; cursor: pointer; }
+.voice-correction { margin-block: 16px; padding: 16px; border: 1px solid var(--line); border-radius: 8px; }
+.voice-correction > label { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 600; }
+.voice-correction textarea { display: block; width: 100%; min-height: 140px; font: inherit; font-size: 16px; line-height: 1.8; }
+.voice-interview-page .interview-conversation { flex: none; margin-block: 16px; border-block: 1px solid var(--line); }
+.voice-interview-page .interview-conversation > summary { padding-block: 14px; cursor: pointer; color: var(--muted); font-size: 13px; }
+.voice-interview-page .conversation-scroll { min-height: 0; max-height: none; overflow: visible; }
+.voice-interview-page .session-evidence { margin-inline: 0; }
+.voice-interview-page .voice-stage + .session-evidence { margin-top: 20px; }
+.voice-interview-page summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 3px; }
+
+@media (max-width: 820px) {
+  .topbar { gap: 12px; }
+  .topnav { min-width: 0; overflow-x: auto; }
+  .nav-link { white-space: nowrap; flex-shrink: 0; }
+  .brand { flex-shrink: 0; }
+  .voice-interview-page .stage-topline { align-items: flex-start; flex-wrap: wrap; gap: 12px; }
+  .voice-interview-page .main-stage.has-session { padding: 20px; }
+  .voice-interview-page .stage-actions { justify-content: flex-start; }
+  .voice-interview-page .stage-actions .button { min-height: 44px; }
+  .voice-current-question { padding-top: 24px; }
+}
+@media (max-width: 560px) {
+  .voice-interview-page .main-stage.has-session { padding: 16px; }
+  .voice-current-question h2 { font-size: 22px; }
+  .voice-correction { padding: 12px; }
+  .voice-correction .composer-footer { align-items: flex-start; flex-direction: column; gap: 12px; }
+}

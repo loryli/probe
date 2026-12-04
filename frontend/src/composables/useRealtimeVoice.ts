@@ -15,6 +15,11 @@ type VoiceEvent = {
 export function useRealtimeVoice(
   target: () => { sessionId: string; turnId: string },
   disabled: () => boolean,
+  options: {
+    duplexId?: string
+    preserve?: (turnId: string, text: string) => void
+    audioContext?: () => AudioContext
+  } = {},
 ) {
   const phase = ref<Phase>('idle')
   const candidate = ref('')
@@ -27,6 +32,9 @@ export function useRealtimeVoice(
   const recoveryBusy = ref(false)
   const recoveryNotice = ref('')
   const errorCode = ref('')
+  const speaking = ref(false)
+  const heardSpeech = ref(false)
+  const finishReason = ref('user')
   const handledAttempts = new Set<string>()
   let disposed = false
   let recoveryGeneration = 0
@@ -211,7 +219,7 @@ export function useRealtimeVoice(
     const previousContext = context
     context = null
     if (previousContext) previousContext.onstatechange = null
-    void previousContext?.close().catch(() => undefined)
+    if (!options.audioContext) void previousContext?.close().catch(() => undefined)
     const previousSocket = socket
     socket = null
     if (previousSocket) {
@@ -225,6 +233,7 @@ export function useRealtimeVoice(
     generation++
     candidate.value = finalText()
     phase.value = 'interrupted'
+    speaking.value = false
     notice.value = message
     errorCode.value = code
     release()
@@ -244,6 +253,8 @@ export function useRealtimeVoice(
     order.value = []
     seconds.value = 0
     errorCode.value = ''
+    speaking.value = heardSpeech.value = false
+    finishReason.value = 'user'
     attemptMayExist = false
   }
 
@@ -266,6 +277,7 @@ export function useRealtimeVoice(
   async function finish(reason: 'user' | 'limit' | 'pause' | 'hidden' = 'user') {
     if (phase.value !== 'recording') return
     const token = generation
+    finishReason.value = reason
     phase.value = 'finishing'
     notice.value = '正在收齐最后一句，回答尚未提交。'
     window.clearInterval(recordingTimer)
@@ -273,8 +285,8 @@ export function useRealtimeVoice(
       const currentCapture = capture
       capture = null
       await currentCapture?.stop()
-      stopMicrophone()
       if (token !== generation) return
+      stopMicrophone()
       command('input.finish', { last_seq: seq, reason })
       finalTimer = window.setTimeout(() => interrupt('尾句识别未完成，请核对已定稿文字。', 'voice_finalize_timeout'), 10_000)
     } catch (error) {
@@ -296,9 +308,10 @@ export function useRealtimeVoice(
       permissionTimer = window.setTimeout(() => interrupt(
         '麦克风准备超时，已停止本次操作；可处理浏览器权限后明确重录，或继续打字。', 'voice_permission_timeout',
       ), 20_000)
-      const audioContext = new AudioContext()
+      const audioContext = options.audioContext?.() ?? new AudioContext()
       context = audioContext
       await audioContext.resume()
+      if (token !== generation || disabled()) return
       const mic = await navigator.mediaDevices.getUserMedia({ audio: {
         channelCount: 1, echoCancellation: true, noiseSuppression: true,
       } })
@@ -327,7 +340,9 @@ export function useRealtimeVoice(
       notice.value = '正在连接实时识别…'
       const url = new URL(`/interviews/${current.sessionId}/voice`, window.location.href)
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-      url.search = new URLSearchParams({ turn_id: current.turnId, connection_id: connectionId }).toString()
+      const query = new URLSearchParams({ turn_id: current.turnId, connection_id: connectionId, channel: 'input' })
+      if (options.duplexId) query.set('duplex_id', options.duplexId)
+      url.search = query.toString()
       const channel = new WebSocket(url)
       socket = channel
       await new Promise<void>((resolve, reject) => {
@@ -367,6 +382,10 @@ export function useRealtimeVoice(
             window.clearTimeout(connectTimer)
             rejectReady = null
             resolve()
+          } else if (message.type === 'input.speech_started') {
+            heardSpeech.value = speaking.value = true
+          } else if (message.type === 'input.speech_stopped') {
+            speaking.value = false
           } else if (['transcript.preview', 'segment.final'].includes(message.type)) {
             if (!message.segment_id || typeof message.text !== 'string' || message.text.length > 8000) {
               interrupt('识别文本不符合要求，请核对已有文字。')
@@ -392,6 +411,8 @@ export function useRealtimeVoice(
               return
             }
             candidate.value = message.text
+            finishReason.value = message.reason ?? 'user'
+            speaking.value = false
             phase.value = 'review'
             notice.value = message.reason === 'limit'
               ? '已达单次 3 分钟上限；核对后可追加到回答，面试没有结束。'
@@ -452,14 +473,25 @@ export function useRealtimeVoice(
   watch(disabled, (value) => {
     if (value) interrupt('作答状态已变化，录音已停止；已定稿文字保留在本页。', 'voice_answer_state_changed')
   }, { flush: 'sync' })
+  watch(() => target().turnId, (_, previousTurn) => {
+    const text = candidate.value || finalText()
+    if (text.trim()) options.preserve?.(previousTurn, text)
+    reset()
+    recoverable.value = []
+    recoveryGeneration++
+    recoveryBusy.value = false
+    recoveryNotice.value = ''
+  }, { flush: 'sync' })
   onMounted(() => {
-    void loadDrafts()
+    if (!options.duplexId) void loadDrafts()
     document.addEventListener('visibilitychange', stopWhenHidden)
     window.addEventListener('pagehide', pageExit)
     window.addEventListener('pageshow', pageRestored)
     window.addEventListener('offline', networkLost)
   })
   onBeforeUnmount(() => {
+    const text = candidate.value || finalText()
+    if (text.trim()) options.preserve?.(target().turnId, text)
     disposed = true
     recoveryGeneration++
     document.removeEventListener('visibilitychange', stopWhenHidden)
@@ -475,5 +507,6 @@ export function useRealtimeVoice(
     recoverable, recoveryBusy, recoveryNotice, loadDrafts, restoreDraft, discardDraft, applied,
     errorCode, stopForText,
     readCurrentDraft,
+    speaking, heardSpeech, finishReason,
   }
 }

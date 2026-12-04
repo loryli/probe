@@ -408,9 +408,15 @@ class PlannerService:
                 category=category, tags=tags, difficulty=difficulty,
             ))
         keywords = terms(focus)
+        # 关键词未命中时不推荐，难度匹配只能用于相关题目之间的排序。
+        matches = [
+            item for item in snapshots
+            if keywords and question_score(item, keywords, depth)[0] > 0
+        ]
         recommended = sorted(
-            snapshots, key=lambda item: question_score(item, keywords, depth), reverse=True,
-        )[:MAX_QUESTIONS]
+            matches, key=lambda item: question_score(item, keywords, depth), reverse=True,
+        )
+        # 返回全部匹配 ID，供页面先按分类筛选；MAX_QUESTIONS 只限制实际入选数。
         questions = [QuestionOption(
             **row.model_dump(exclude={"question_text", "standard_answer_text", "user_notes"}),
             question_text=row.question_text[:MAX_QUESTION_TEXT_CHARS],

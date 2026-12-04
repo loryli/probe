@@ -7,6 +7,7 @@ import MaterialsView from './views/MaterialsView.vue'
 import PlannerView from './views/PlannerView.vue'
 import './styles/base.css'
 import './styles/workspace.css'
+import './styles/voice-interview.css'
 import './styles/question-bank.css'
 import './styles/materials.css'
 import './styles/planner.css'
@@ -19,7 +20,10 @@ const router = createRouter({
     { path: '/questions', component: QuestionBankView },
     { path: '/materials', component: MaterialsView },
     { path: '/planner', component: PlannerView },
-    { path: '/interviews/:sessionId?', component: InterviewWorkspace },
+    { path: '/interviews/:sessionId?', name: 'text-interview', component: InterviewWorkspace,
+      props: { experience: 'text' }, meta: { interviewExperience: 'text' } },
+    { path: '/voice-interviews/:sessionId?', name: 'voice-interview', component: InterviewWorkspace,
+      props: { experience: 'voice' }, meta: { interviewExperience: 'voice' } },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })

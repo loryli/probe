@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import VoiceAnswer from '../components/VoiceAnswer.vue'
-import RealtimeVoicePanel from '../components/RealtimeVoicePanel.vue'
+import VoiceInterviewStage from '../components/VoiceInterviewStage.vue'
 import ObjectiveProbePoints from '../components/ObjectiveProbePoints.vue'
 import { useInterview } from '../composables/useInterview'
-import { useQuestionPlayback } from '../composables/useQuestionPlayback'
-import { useCloudQuestionPlayback } from '../composables/useCloudQuestionPlayback'
 import type { InterviewTurn } from '../types'
 
-const interview = useInterview()
+const props = withDefaults(defineProps<{ experience?: 'text' | 'voice' }>(), { experience: 'text' })
+const isVoice = computed(() => props.experience === 'voice')
+const interview = useInterview(isVoice.value ? '/voice-interviews' : '/interviews')
+const voiceConfigured = computed(() => Boolean(interview.options.value?.voice_realtime_configured
+  && interview.options.value?.voice_tts_configured))
+const conversationOpen = ref(false)
 const questionBankPlan = computed(() => interview.availablePlans.value
   .find((plan) => plan.id === interview.selectedPlan.value)?.practice_mode === 'question_bank')
 const historyOpen = ref(true)
@@ -18,36 +20,15 @@ const recordDialogEl = ref<HTMLDialogElement | null>(null)
 const transcript = ref<HTMLElement | null>(null)
 const planChoice = ref<HTMLSelectElement | null>(null)
 const answerEditor = ref<HTMLTextAreaElement | null>(null)
-const microphoneActive = ref(false)
-const recordingPreviewActive = ref(false)
-// 只记输入方式偏好，不在浏览器存储语音正文；刷新后可读取同题服务端定稿。
-function preferredVoiceMode(): 'segment' | 'realtime' {
-  try { return sessionStorage.getItem('probe.voice.input-mode') === 'realtime' ? 'realtime' : 'segment' }
-  catch { return 'segment' }
+const voiceStage = ref<InstanceType<typeof VoiceInterviewStage> | null>(null)
+async function submitVoiceAnswer(turnId: string, text: string) {
+  if (!interview.canAnswer.value || interview.currentQuestion.value?.id !== turnId) {
+    return false
+  }
+  interview.answer.value = text
+  await interview.submitAnswer()
+  return !interview.error.value && interview.currentQuestion.value?.id !== turnId
 }
-const voiceMode = ref<'segment' | 'realtime'>(preferredVoiceMode())
-function switchVoiceMode(mode: 'segment' | 'realtime') {
-  if (voiceMode.value === mode) return
-  if (interview.voiceDraftActive.value
-    && !window.confirm('切换会停止录音并放弃本页尚未使用的语音编辑；实时识别已保存的定稿仍可在到期前恢复。继续吗？')) return
-  microphoneActive.value = false
-  recordingPreviewActive.value = false
-  interview.voiceDraftActive.value = false
-  voiceMode.value = mode
-  try { sessionStorage.setItem('probe.voice.input-mode', mode) } catch { /* 不支持存储时仍可使用。 */ }
-}
-const cloudPlayback = useCloudQuestionPlayback(() => {
-  const question = interview.currentQuestion.value
-  const session = interview.session.value
-  if (!interview.canAnswer.value || !session || !question || !interview.options.value?.voice_tts_configured) return null
-  return { sessionId: session.id, turnId: question.id }
-}, () => microphoneActive.value || recordingPreviewActive.value)
-const playback = useQuestionPlayback(() => {
-  const question = interview.currentQuestion.value
-  const session = interview.session.value
-  if (!interview.canAnswer.value || !session || !question?.text.trim()) return null
-  return { key: `${session.id}:${question.id}`, text: question.text }
-}, () => microphoneActive.value || recordingPreviewActive.value || cloudPlayback.active.value)
 const now = ref(Date.now())
 const observedAt = ref(Date.now())
 let timer: number | undefined
@@ -141,23 +122,21 @@ function locateEvidence(turnId: string) {
   if (turn) scrollToTurn(turn.sequence)
 }
 function scrollToTurn(sequence: number) {
-  const node = document.getElementById(`turn-${sequence}`)
-  node?.scrollIntoView({ block: 'center', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
-  node?.focus({ preventScroll: true })
+  conversationOpen.value = true
+  void nextTick(() => {
+    const node = document.getElementById(`turn-${sequence}`)
+    node?.scrollIntoView({ block: 'center', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+    node?.focus({ preventScroll: true })
+  })
 }
 async function submit() {
   await interview.submitAnswer()
   scrollTranscript()
 }
-function useVoiceDraft(text: string) {
-  if (!interview.canAnswer.value) return
-  interview.answer.value = text
-  void nextTick(() => answerEditor.value?.focus())
-}
-function focusAnswer() { void nextTick(() => answerEditor.value?.focus()) }
-function stopCloudAndAnswer() {
-  cloudPlayback.stop()
-  focusAnswer()
+function restoreAnswer() {
+  interview.restoreAnswer()
+  if (isVoice.value && interview.answer.value.trim()) voiceStage.value?.openCorrection()
+  else void nextTick(() => answerEditor.value?.focus())
 }
 function toggleHistory() { historyOpen.value = !historyOpen.value }
 function openRecordDialog() {
@@ -201,14 +180,14 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
 </script>
 
 <template>
-  <main class="interview-page">
+  <main class="interview-page" :class="{ 'voice-interview-page': isVoice, 'has-live-session': interview.session.value && interview.session.value.status !== 'completed' }">
 
     <div class="workspace-frame">
-      <aside class="rail">
+      <aside v-if="!isVoice || !interview.session.value || interview.session.value.status === 'completed'" class="rail">
         <div class="rail-heading">
           <div>
             <p class="eyebrow">PRACTICE ROOM</p>
-            <h1>模拟面试</h1>
+            <h1>{{ isVoice ? '语音面试' : '文字面试' }}</h1>
           </div>
           <button class="icon-button rail-refresh" type="button" aria-label="刷新本场状态" title="刷新本场状态" @click="interview.refresh()">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 8A6.8 6.8 0 0 0 4.2 6.2L3 7.5m0 0V4.8m0 2.7h2.7M3.5 12a6.8 6.8 0 0 0 12.3 1.8l1.2-1.3m0 0v2.7m0-2.7h-2.7" /></svg>
@@ -218,7 +197,7 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
         <section v-if="!interview.session.value" class="start-section">
           <div class="start-art" aria-hidden="true"><span class="art-orbit orbit-one"></span><span class="art-orbit orbit-two"></span><span class="art-core">练</span><span class="art-spark">✳</span></div>
           <p class="eyebrow">A SPACE TO THINK</p>
-          <h2>把思路<br />说完整。</h2>
+          <h2>{{ isVoice ? '开口回答，' : '整理思路，' }}<br />{{ isVoice ? '自然接话。' : '写清依据。' }}</h2>
           <p class="start-copy">{{ questionBankPlan ? '练习所选题库原题，可开启独立 AI 分析。' : '根据你的回答动态推进练习。' }}</p>
 
           <div v-if="interview.availablePlans.value.length" class="start-form">
@@ -228,12 +207,13 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
                 {{ plan.practice_mode === 'question_bank' ? '纯题库' : '项目面试' }} · {{ plan.direction || '未命名方向' }} · {{ plan.duration_minutes }} 分钟
               </option>
             </select>
-            <div class="mode-choice" role="group" aria-label="面试模式">
+            <div class="mode-choice" role="group" aria-label="出题与分析方式">
               <button type="button" :class="{ chosen: interview.mode.value === 'model' }" @click="interview.mode.value = 'model'">{{ questionBankPlan ? '开启 AI 分析' : '模型面试' }}</button>
               <button type="button" :class="{ chosen: interview.mode.value === 'rule' }" @click="interview.mode.value = 'rule'">{{ questionBankPlan ? '仅练原题' : '规则练习' }}</button>
             </div>
-            <button class="button button-primary button-wide" type="button" :disabled="interview.pageBusy.value" @click="interview.start()">
-              <span>{{ interview.pageBusy.value ? (questionBankPlan ? '正在准备原题…' : '正在准备开场…') : '开始一场练习' }}</span><span aria-hidden="true">↗</span>
+            <p v-if="isVoice && interview.options.value && !voiceConfigured" class="voice-configuration-note" role="status">语音面试需要同时配置实时识别与云端播报。配置完成后刷新页面。</p>
+            <button class="button button-primary button-wide" type="button" :disabled="interview.pageBusy.value || (isVoice && !voiceConfigured)" @click="interview.start()">
+              <span>{{ interview.pageBusy.value ? (questionBankPlan ? '正在准备原题…' : '正在准备开场…') : isVoice ? '准备语音面试' : '开始文字面试' }}</span><span aria-hidden="true">↗</span>
             </button>
           </div>
           <div v-else-if="interview.pageBusy.value" class="empty-inline"><span class="spinner"></span>正在读取可用计划</div>
@@ -259,22 +239,24 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
           <div class="rail-divider"></div>
           <button class="history-toggle" type="button" :aria-expanded="historyOpen" @click="toggleHistory()"><span>最近练习</span><span class="history-count">{{ interview.sessions.value.length }}</span><span class="chevron" :class="{ open: historyOpen }">⌄</span></button>
           <div v-if="historyOpen" class="history-list">
-            <RouterLink v-for="item in interview.sessions.value.slice(0, 5)" :key="item.id" :to="`/interviews/${item.id}`" class="history-item" :class="{ selected: item.id === interview.session.value.id }">
+            <RouterLink v-for="item in interview.sessions.value.slice(0, 5)" :key="item.id" :to="interview.sessionPath(item.id)" class="history-item" :class="{ selected: item.id === interview.session.value.id }">
               <span class="history-status" :class="`status-${item.status}`"></span><span class="history-item-copy"><strong>{{ item.direction }}</strong><small>{{ formatDate(item.created_at) }} · {{ item.answer_count }} 个回答</small></span>
             </RouterLink>
             <p v-if="!interview.sessions.value.length" class="history-empty">完成一场练习后会出现在这里。</p>
           </div>
         </section>
 
-        <section v-if="!interview.session.value && interview.sessions.value.length" class="recent-starts"><p class="eyebrow">继续练习 / 回看复盘</p><RouterLink v-for="item in interview.sessions.value.slice(0, 5)" :key="item.id" :to="`/interviews/${item.id}`" class="history-item"><span class="history-item-copy"><strong>{{ item.direction || '模拟面试' }}</strong><small>{{ sessionStatusText(item.status) }} · {{ item.answer_count }} 个回答 · {{ formatDate(item.created_at) }}</small></span></RouterLink></section>
-        <div class="rail-bottom"><span class="keyboard-hint">⌘ / Ctrl <kbd>↵</kbd> 提交回答</span><div class="rail-bottom-actions"><button class="record-manage-link" type="button" @click="openRecordDialog()">记录管理</button><button class="new-session-link" type="button" @click="interview.newSession()">＋ 新练习</button></div></div>
+        <section v-if="!interview.session.value && interview.sessions.value.length" class="recent-starts"><p class="eyebrow">共用记录 / 在此工作区继续</p><RouterLink v-for="item in interview.sessions.value.slice(0, 5)" :key="item.id" :to="interview.sessionPath(item.id)" class="history-item"><span class="history-item-copy"><strong>{{ item.direction || '模拟面试' }}</strong><small>{{ sessionStatusText(item.status) }} · {{ item.answer_count }} 个回答 · {{ formatDate(item.created_at) }}</small></span></RouterLink></section>
+        <div class="rail-bottom"><span class="keyboard-hint">{{ isVoice ? '耳机 · 麦克风 · 前台使用' : 'Ctrl / ⌘ Enter 提交回答' }}</span><div class="rail-bottom-actions"><button class="record-manage-link" type="button" @click="openRecordDialog()">记录管理</button><button class="new-session-link" type="button" @click="interview.newSession()">＋ 新练习</button></div></div>
       </aside>
 
       <section class="main-stage" :class="{ 'has-session': interview.session.value }">
         <template v-if="interview.session.value">
           <div class="stage-topline">
-            <div><p class="eyebrow">{{ openingStage ? 'INTERVIEW OPENING' : currentObjective?.source === 'project' ? 'PROJECT QUESTION' : 'QUESTION BANK' }}<span v-if="interview.currentQuestion.value?.is_followup"> / FOLLOW-UP</span></p><div class="stage-title">{{ stageTitle }}</div></div>
+            <div><p class="eyebrow">{{ isVoice ? 'VOICE INTERVIEW' : openingStage ? 'INTERVIEW OPENING' : currentObjective?.source === 'project' ? 'PROJECT QUESTION' : 'QUESTION BANK' }}<span v-if="interview.currentQuestion.value?.is_followup"> / FOLLOW-UP</span></p><div class="stage-title">{{ stageTitle }}</div><p v-if="isVoice" class="voice-session-summary">{{ interview.session.value.direction }} · {{ remainingLabel }} · {{ completedObjectives }} / {{ interview.session.value.objectives.length }} 个目标已推进</p></div>
             <div class="stage-actions">
+              <button v-if="isVoice" class="button button-quiet" type="button" @click="openRecordDialog()">记录</button>
+              <button v-if="isVoice" class="button button-quiet" type="button" :disabled="interview.isLocked.value" @click="interview.newSession()">新面试</button>
               <button v-if="interview.session.value.status === 'active'" class="button button-quiet" type="button" :disabled="interview.isLocked.value" @click="interview.control('pause')">暂停</button>
               <button v-if="interview.session.value.status === 'paused'" class="button button-quiet" type="button" :disabled="interview.isLocked.value" @click="interview.control('resume')">继续</button>
               <button v-if="interview.session.value.status === 'active'" class="button button-quiet" type="button" :disabled="interview.isLocked.value" @click="interview.control('skip')">{{ openingStage ? '跳过本阶段' : '跳过目标' }}</button>
@@ -297,6 +279,14 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
           </div>
           <div v-if="interview.analysisError.value" class="analysis-page-error" role="status">逐轮分析：{{ interview.analysisError.value }} <button type="button" @click="interview.loadAnalyses(interview.session.value.id)">重新读取</button></div>
 
+          <VoiceInterviewStage v-if="isVoice" ref="voiceStage"
+            :key="interview.session.value.id" :session="interview.session.value" :answer="interview.answer.value"
+            :can-answer="interview.canAnswer.value" :realtime-configured="Boolean(interview.options.value?.voice_realtime_configured)"
+            :tts-configured="Boolean(interview.options.value?.voice_tts_configured)"
+            :segment-configured="Boolean(interview.options.value?.voice_transcription_configured)"
+            :submit-answer="submitVoiceAnswer" @update:answer="interview.answer.value = $event"
+            @draft-active="interview.voiceDraftActive.value = $event" />
+
           <details v-if="interview.session.value.objectives.some((item) => item.probe_points?.length)" :key="interview.session.value.id" class="session-evidence">
             <summary>考察目标与本场证据</summary>
             <section v-for="objective in interview.session.value.objectives.filter((item) => item.probe_points?.length)" :key="objective.id">
@@ -304,6 +294,9 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
               <ObjectiveProbePoints :points="objective.probe_points ?? []" :switch-condition="objective.switch_condition" :assessments="objective.point_assessments ?? []" @locate="locateEvidence" />
             </section>
           </details>
+          <details class="interview-conversation" :open="!isVoice || interview.session.value.status === 'completed' || conversationOpen"
+            @toggle="conversationOpen = ($event.target as HTMLDetailsElement).open">
+          <summary v-show="isVoice">问答记录与逐轮分析 · {{ interview.session.value.answer_count }} 个回答</summary>
           <div ref="transcript" class="conversation-scroll">
             <article v-for="turn in interview.session.value.turns" :id="`turn-${turn.sequence}`" :key="turn.id" tabindex="-1" class="turn-row" :class="`turn-${turn.role}`">
               <div v-if="turn.role === 'interviewer'" class="turn-avatar interviewer-avatar">面</div>
@@ -347,49 +340,17 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
             <div v-else-if="interview.phase.value === 'streaming'" class="thinking-row"><span class="thinking-mark"><i></i><i></i><i></i></span><span>{{ interview.session.value.practice_mode === 'question_bank' ? '正在读取冻结原题，不等待 AI 分析' : '结合你的回答，组织下一步问题' }}</span></div>
             <div v-if="!interview.session.value.turns.length && interview.phase.value === 'loading'" class="thinking-row"><span class="spinner"></span><span>正在准备这场练习…</span></div>
           </div>
+          </details>
 
-          <details v-if="interview.preservedAnswer.value" class="preserved-answer" open><summary>保留的未提交草稿（当前问题已变化）</summary><p>{{ interview.preservedAnswer.value.question }}</p><pre>{{ interview.preservedAnswer.value.text }}</pre><button class="button button-quiet" type="button" :disabled="!interview.canAnswer.value" @click="interview.restoreAnswer()">载入当前回答框</button></details>
+          <details v-if="interview.preservedAnswer.value" class="preserved-answer" open><summary>保留的未提交草稿（当前问题已变化）</summary><p>{{ interview.preservedAnswer.value.question }}</p><pre>{{ interview.preservedAnswer.value.text }}</pre><button class="button button-quiet" type="button" :disabled="!interview.canAnswer.value" @click="restoreAnswer">载入当前回答框</button></details>
           <div v-if="interview.session.value.status === 'paused'" class="paused-prompt"><strong>练习已暂停</strong><p>{{ interview.answer.value.trim() ? '当前回答草稿仍保留在本页；点击继续后可以接着编辑。' : '点击继续返回作答，也可以直接结束并生成复盘。' }}</p></div>
-          <form v-if="interview.session.value.status !== 'completed' && interview.currentQuestion.value" class="answer-composer" @submit.prevent="submit()">
+          <form v-if="!isVoice && interview.session.value.status !== 'completed' && interview.currentQuestion.value" class="answer-composer" @submit.prevent="submit()">
             <div class="composer-label">
               <label for="answer-draft">你的回答</label>
               <div class="composer-tools">
-                <button v-if="interview.options.value?.voice_tts_configured && cloudPlayback.supported"
-                  class="button button-outline button-small question-playback" type="button"
-                  :disabled="!interview.canAnswer.value || microphoneActive || recordingPreviewActive"
-                  @click="cloudPlayback.toggle">{{ cloudPlayback.active.value ? '停止云端播报' : '云端读题' }}</button>
-                <button v-if="cloudPlayback.active.value" class="button button-outline button-small"
-                  type="button" @click="stopCloudAndAnswer">停止播报并回答</button>
-                <button v-if="playback.supported" class="button button-outline button-small question-playback"
-                  type="button" :disabled="!interview.canAnswer.value || microphoneActive || recordingPreviewActive || cloudPlayback.active.value" @click="playback.toggle">
-                  {{ playback.state.value === 'idle' ? '设备朗读' : '停止朗读' }}
-                </button>
                 <span>{{ interview.answer.value.length.toLocaleString() }} / 8,000</span>
               </div>
             </div>
-            <p v-if="playback.error.value" class="playback-notice" role="status">{{ playback.error.value }}</p>
-            <p v-if="cloudPlayback.error.value" class="playback-notice" role="alert">{{ cloudPlayback.error.value }}</p>
-            <p v-if="cloudPlayback.notice.value" class="playback-notice" role="status">{{ cloudPlayback.notice.value }}</p>
-            <div v-if="interview.options.value?.voice_realtime_configured" class="voice-mode-picker" role="group" aria-label="语音输入方式">
-              <button type="button" :aria-pressed="voiceMode === 'segment'" :disabled="!interview.canAnswer.value"
-                @click="switchVoiceMode('segment')">分段录音</button>
-              <button type="button" :aria-pressed="voiceMode === 'realtime'" :disabled="!interview.canAnswer.value"
-                @click="switchVoiceMode('realtime')">实时字幕 · 试用</button>
-            </div>
-            <RealtimeVoicePanel v-if="voiceMode === 'realtime' && interview.options.value?.voice_realtime_configured"
-              :key="`live:${interview.session.value.id}:${interview.currentQuestion.value.id}`"
-              :session-id="interview.session.value.id" :turn-id="interview.currentQuestion.value.id"
-              :answer="interview.answer.value" :disabled="!interview.canAnswer.value || cloudPlayback.active.value"
-              @draft-active="interview.voiceDraftActive.value = $event"
-              @edit-text="focusAnswer" @fallback="switchVoiceMode('segment')"
-              @microphone-active="microphoneActive = $event" @apply="useVoiceDraft" />
-            <VoiceAnswer v-else :key="`${interview.session.value.id}:${interview.currentQuestion.value.id}`"
-              :session-id="interview.session.value.id" :turn-id="interview.currentQuestion.value.id"
-              :answer="interview.answer.value" :disabled="!interview.canAnswer.value || cloudPlayback.active.value"
-              :configured="interview.options.value?.voice_transcription_configured"
-              @draft-active="interview.voiceDraftActive.value = $event"
-              @preview-active="recordingPreviewActive = $event"
-              @microphone-active="microphoneActive = $event" @apply="useVoiceDraft" />
             <textarea id="answer-draft" ref="answerEditor" v-model="interview.answer.value" :disabled="!interview.canAnswer.value" maxlength="8000" rows="4" :placeholder="answerPlaceholder" @keydown="keySubmit"></textarea>
             <div class="composer-footer"><span>自动保存后生成下一步</span><button class="button button-submit" type="submit" :disabled="!interview.canAnswer.value || !interview.answer.value.trim()"><span>{{ interview.phase.value === 'saving' ? '提交中' : '提交回答' }}</span><span aria-hidden="true">↑</span></button></div>
           </form>
@@ -405,8 +366,8 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
 
         <section v-else class="welcome-panel">
           <div class="welcome-index"><span>01</span><span>练习 · 回答 · 复盘</span><span>2026</span></div>
-          <div class="welcome-copy"><p class="eyebrow">YOUR PERSONAL INTERVIEW STUDIO</p><h2>练习，不是背诵。<br /><em>是把思路说清楚。</em></h2><p>用自己的项目和问题做一场有依据的模拟面试。每个回答都会被保存，结束后再回看哪些地方讲清楚了，哪些还值得继续练。</p><button class="welcome-cta" type="button" @click="planChoice?.focus()">从左侧选择计划开始 <span>←</span></button></div>
-          <div class="welcome-foot"><span>文字练习现在可用</span><span class="future-channel"><i></i>{{ interview.options.value?.voice_transcription_configured ? '已启用语音转写' : '可选语音转写' }}</span></div>
+          <div class="welcome-copy"><p class="eyebrow">{{ isVoice ? 'VOICE INTERVIEW' : 'TEXT INTERVIEW' }}</p><h2>{{ isVoice ? '听题，开口回答。' : '整理思路，写清依据。' }}<br /><em>{{ isVoice ? '按真实面试的节奏交流。' : '逐轮练习，回看复盘。' }}</em></h2><p>{{ isVoice ? '面试官播报问题，你可以直接开口打断。回答停顿后自动收尾，保存回答并衔接下一问；需要更多时间时点击继续思考。' : '用自己的项目和题库做一场文字模拟面试。编辑并提交回答，结束后回看问答记录与复盘。' }}</p><button class="welcome-cta" type="button" @click="planChoice?.focus()">选择计划，{{ isVoice ? '准备语音面试' : '开始文字面试' }} <span>←</span></button></div>
+          <div class="welcome-foot"><span>{{ isVoice ? '实时识别 · 语音播报 · 说话打断' : '文字输入 · 手动提交' }}</span><RouterLink :to="{ path: isVoice ? '/interviews' : '/voice-interviews', query: { plan: interview.selectedPlan.value || undefined } }">{{ isVoice ? '前往文字面试 →' : '前往语音面试 →' }}</RouterLink></div>
           <div class="welcome-glyph" aria-hidden="true"><div class="glyph-ring ring-a"></div><div class="glyph-ring ring-b"></div><div class="glyph-cursor"></div><span>思</span><small>STAY WITH THE QUESTION</small></div>
         </section>
       </section>
@@ -426,7 +387,7 @@ onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer) })
       <div v-else-if="interview.recordSessions.value.length" class="record-dialog-list" :aria-busy="recordBusy">
         <div v-for="item in interview.recordSessions.value" :key="item.id" class="record-dialog-row">
           <input type="checkbox" :checked="interview.checkedSessionIds.value.includes(item.id)" :disabled="item.status === 'active' || recordBusy" :aria-label="`选择记录：${item.direction || '模拟面试'}`" @change="onSessionCheck(item.id, $event)" />
-          <RouterLink v-if="!interview.deleteBusy.value" class="record-dialog-copy" :to="`/interviews/${item.id}`" @click="closeRecordDialog()"><strong>{{ item.direction || '模拟面试' }}</strong><small>{{ formatDate(item.created_at) }} · {{ item.answer_count }} 个回答 · {{ sessionStatusText(item.status) }}</small></RouterLink>
+          <RouterLink v-if="!interview.deleteBusy.value" class="record-dialog-copy" :to="interview.sessionPath(item.id)" @click="closeRecordDialog()"><strong>{{ item.direction || '模拟面试' }}</strong><small>{{ formatDate(item.created_at) }} · {{ item.answer_count }} 个回答 · {{ sessionStatusText(item.status) }}</small></RouterLink>
           <span v-else class="record-dialog-copy">{{ item.direction || '模拟面试' }}</span>
         </div>
       </div>

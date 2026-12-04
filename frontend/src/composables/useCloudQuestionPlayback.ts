@@ -2,7 +2,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiRequest } from '../api/common'
 import { PcmPlayback } from '../audio/pcmPlayback'
 
-type Target = { sessionId: string; turnId: string }
+type Target = { sessionId: string; turnId: string; duplexId?: string }
 type Info = { signature: string; cached: boolean; sample_rate: number }
 type PlaybackEvent = {
   v: number; type: string; turn_id: string; connection_id: string; playback_id?: string
@@ -10,7 +10,10 @@ type PlaybackEvent = {
   seq?: number; audio?: string; last_seq?: number; replay?: boolean; message?: string
 }
 
-export function useCloudQuestionPlayback(getTarget: () => Target | null, blocked: () => boolean) {
+export function useCloudQuestionPlayback(
+  getTarget: () => Target | null, blocked: () => boolean,
+  authorized: () => boolean = () => false,
+) {
   const state = ref<'idle' | 'preparing' | 'connecting' | 'playing' | 'draining'>('idle')
   const active = computed(() => state.value !== 'idle')
   const error = ref('')
@@ -27,6 +30,18 @@ export function useCloudQuestionPlayback(getTarget: () => Target | null, blocked
   let connectionId = ''
   let current: Target | null = null
   let receivedFinished = false
+
+  function closeAudio() {
+    if (context) {
+      context.onstatechange = null
+      void context.close().catch(() => undefined)
+      context = null
+    }
+  }
+  function prepare() {
+    context ??= new AudioContext()
+    return context.resume()
+  }
 
   function command(type: string, fields: Record<string, unknown> = {}) {
     if (socket?.readyState !== WebSocket.OPEN || !current) throw new Error('播放连接已中断。')
@@ -45,11 +60,8 @@ export function useCloudQuestionPlayback(getTarget: () => Target | null, blocked
     // 先清空本地待播节点，再关网络，避免旧音频继续播放。
     player?.cancel()
     player = null
-    if (context) {
-      context.onstatechange = null
-      void context.close().catch(() => undefined)
-      context = null
-    }
+    if (context) context.onstatechange = null
+    if (!authorized()) closeAudio()
     const previous = socket
     socket = null
     if (previous) {
@@ -81,7 +93,7 @@ export function useCloudQuestionPlayback(getTarget: () => Target | null, blocked
     current = target
     receivedFinished = false
     try {
-      const audioContext = new AudioContext()
+      const audioContext = context ?? new AudioContext()
       context = audioContext
       timer = window.setTimeout(() => fail('播放准备超时，请检查浏览器权限或网络。'), 20_000)
       // 从用户点击立即解锁音频，后续 HTTP / WS 就绪不会自动获取播放权限。
@@ -93,7 +105,7 @@ export function useCloudQuestionPlayback(getTarget: () => Target | null, blocked
       )
       if (token !== generation || blocked() || getTarget()?.turnId !== target.turnId) return
       window.clearTimeout(timer)
-      if (!info.cached && !window.confirm('本题没有可用的语音缓存。现在调用云端服务生成并播放本题，可能产生费用。继续吗？')) {
+      if (!info.cached && !authorized() && !window.confirm('本题没有可用的语音缓存。现在调用云端服务生成并播放本题，可能产生费用。继续吗？')) {
         stop()
         return
       }
@@ -104,7 +116,9 @@ export function useCloudQuestionPlayback(getTarget: () => Target | null, blocked
       connectionId = crypto.randomUUID()
       const url = new URL(`/interviews/${target.sessionId}/voice`, location.href)
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-      url.search = new URLSearchParams({ turn_id: target.turnId, connection_id: connectionId }).toString()
+      const query = new URLSearchParams({ turn_id: target.turnId, connection_id: connectionId, channel: 'playback' })
+      if (target.duplexId) query.set('duplex_id', target.duplexId)
+      url.search = query.toString()
       const channel = new WebSocket(url)
       socket = channel
       state.value = 'connecting'
@@ -197,9 +211,10 @@ export function useCloudQuestionPlayback(getTarget: () => Target | null, blocked
   })
   onBeforeUnmount(() => {
     stop()
+    closeAudio()
     document.removeEventListener('visibilitychange', hide)
     window.removeEventListener('pagehide', stop)
     window.removeEventListener('offline', offline)
   })
-  return { supported, active, state, error, notice, toggle, stop }
+  return { supported, active, state, error, notice, toggle, stop, prepare }
 }

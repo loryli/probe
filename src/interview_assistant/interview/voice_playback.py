@@ -125,7 +125,7 @@ class QuestionPlayback:
         self.sent = 0
         self.acked = 0
         self.finished = False
-        self.status = "stopped"
+        self.status = "failed"
         self.credit = asyncio.Condition()
 
     async def emit(self, kind: str, **fields: object) -> None:
@@ -169,6 +169,8 @@ class QuestionPlayback:
             if command.type == "playback.start":
                 await self.emit("playback.status", status="synthesized" if self.finished else "playing")
             elif command.type == "playback.stop":
+                self.status = "stopped"
+                self.host.release_channel()
                 return
             elif command.type == "playback.ack":
                 assert command.seq is not None
@@ -181,6 +183,7 @@ class QuestionPlayback:
                 if not self.finished or command.last_seq != self.sent or self.acked != self.sent:
                     raise VoiceFailure("tts_incomplete", "音频尚未完整播放，请核对当前问题。")
                 self.status = "played"
+                self.host.release_channel()
                 await self.emit("playback.ended")
                 return
             else:
@@ -228,9 +231,6 @@ class QuestionPlayback:
                         await asyncio.gather(*tasks[1:], return_exceptions=True)
                         await asyncio.wait_for(self.host.outgoing.join(), timeout=3)
                         return
-        except BaseException:
-            self.status = "failed"
-            raise
         finally:
             for task in tasks:
                 task.cancel()

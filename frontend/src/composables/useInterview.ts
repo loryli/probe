@@ -1,6 +1,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
-import { ApiError, interviewApi } from '../api/interviews'
+import { interviewApi } from '../api/interviews'
+import { RequestError } from '../api/common'
 import type {
   InterviewSession,
   SessionOptions,
@@ -11,9 +12,10 @@ import type {
 
 export type InterviewPhase = 'idle' | 'loading' | 'answering' | 'saving' | 'streaming' | 'recovering' | 'control' | 'report'
 
-export function useInterview() {
+export function useInterview(basePath = '/interviews') {
   const route = useRoute()
   const router = useRouter()
+  const sessionPath = (id?: string) => id ? `${basePath}/${id}` : basePath
   const options = ref<SessionOptions | null>(null)
   const sessions = ref<SessionSummary[]>([])
   const session = ref<InterviewSession | null>(null)
@@ -267,7 +269,7 @@ export function useInterview() {
       session.value = created
       pendingStart.value = null
       answer.value = ''
-      await router.push(`/interviews/${session.value.id}`)
+      await router.push(sessionPath(session.value.id))
       sessions.value = (await interviewApi.list()).items
       if (!session.value.current_turn && session.value.status === 'active' && !session.value.error_code) {
         phase.value = 'streaming'
@@ -321,10 +323,13 @@ export function useInterview() {
       notice.value = ''
       if (finalState.status === 'completed') await loadReport(finalState.id)
       void loadAnalyses(finalState.id)
-      sessions.value = (await interviewApi.list()).items
+      // 最近场次列表不阻塞下一问的收音和播报，也不把列表读取失败视为回答失败。
+      void interviewApi.list().then((result) => {
+        if (!disposed && sessionId.value === active.id) sessions.value = result.items
+      }).catch(() => undefined)
     } catch (cause) {
       if (disposed || token !== mutationGeneration || sessionId.value !== active.id) return
-      const message = cause instanceof ApiError ? cause.message : '连接中断，请读取本场状态。'
+      const message = cause instanceof RequestError ? cause.message : '连接中断，请读取本场状态。'
       error.value = message
       phase.value = 'recovering'
       await loadSession(active.id, true)
@@ -394,7 +399,7 @@ export function useInterview() {
     } catch (cause) {
       if (session.value?.id !== id) return
       report.value = null
-      if (cause instanceof ApiError && cause.status !== 404) error.value = cause.message
+      if (cause instanceof RequestError && cause.status !== 404) error.value = cause.message
     } finally {
       if (session.value?.id === id) reportBusy.value = false
     }
@@ -437,11 +442,12 @@ export function useInterview() {
     stopAnalysisPolling()
     answer.value = ''
     preservedAnswer.value = null
+    voiceDraftActive.value = false
     liveText.value = ''
     error.value = ''
     notice.value = ''
     phase.value = 'idle'
-    void router.push('/interviews')
+    void router.push(sessionPath())
   }
 
   const recordPageSize = 20
@@ -508,7 +514,7 @@ export function useInterview() {
         analysisError.value = ''
         stopAnalysisPolling()
         phase.value = 'idle'
-        await router.push('/interviews')
+        await router.push(sessionPath())
       }
       notice.value = `已删除 ${result.deleted} 场练习记录。`
       sessions.value = sessions.value.filter((item) => !ids.includes(item.id))
@@ -520,7 +526,7 @@ export function useInterview() {
       }
       return true
     } catch (cause) {
-      recordError.value = cause instanceof ApiError ? cause.message : '删除记录失败，请刷新后重试。'
+      recordError.value = cause instanceof RequestError ? cause.message : '删除记录失败，请刷新后重试。'
       return false
     } finally {
       deleteBusy.value = false
@@ -528,7 +534,7 @@ export function useInterview() {
   }
 
   onBeforeRouteUpdate((to, from) => {
-    if (to.params.sessionId !== from.params.sessionId && !confirmDiscard()) return false
+    if ((to.name !== from.name || to.params.sessionId !== from.params.sessionId) && !confirmDiscard()) return false
   })
   onBeforeRouteLeave(() => {
     if (!confirmDiscard()) return false
@@ -569,7 +575,7 @@ export function useInterview() {
     options, sessions, session, report, analyses, analysisBusyIds, memoryBusyIds,
     analysisError, analysisFor,
     selectedPlan, mode, answer, preservedAnswer, restoreAnswer, liveText, phase,
-    pageBusy, reportBusy, deleteBusy, checkedSessionIds, error, notice, sessionId,
+    pageBusy, reportBusy, deleteBusy, checkedSessionIds, error, notice, sessionId, sessionPath,
     currentQuestion, isLocked, canAnswer, voiceDraftActive,
     availablePlans, initialize, start, submitAnswer, retry, control, refresh,
     generateReport, loadSession, loadReport, loadAnalyses, retryAnalysis,

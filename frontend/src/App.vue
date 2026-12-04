@@ -6,7 +6,8 @@ const workspaces = [
   { to: '/', label: '题库', matches: (path: string) => path === '/' || path === '/questions' },
   { to: '/materials', label: '简历', matches: (path: string) => path === '/materials' },
   { to: '/planner', label: '计划', matches: (path: string) => path === '/planner' },
-  { to: '/interviews', label: '练习', matches: (path: string) => path.startsWith('/interviews') },
+  { to: '/interviews', label: '文字面试', matches: (path: string) => path.startsWith('/interviews') },
+  { to: '/voice-interviews', label: '语音面试', matches: (path: string) => path.startsWith('/voice-interviews') },
 ]
 </script>
 
@@ -26,6 +27,6 @@ const workspaces = [
       </nav>
       <div class="topbar-meta"><span class="system-dot" aria-hidden="true"></span><span>本地工作区</span></div>
     </header>
-    <RouterView />
+    <RouterView :key="String(route.meta.interviewExperience ?? 'default')" />
   </div>
 </template>

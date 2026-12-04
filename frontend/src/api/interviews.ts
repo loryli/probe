@@ -1,3 +1,4 @@
+import { apiRequest as request, postJson as json, RequestError } from './common'
 import type {
   InterviewSession,
   MemoryCandidate,
@@ -7,54 +8,6 @@ import type {
   TurnAnalysisJob,
   TurnAnalysisPage,
 } from '../types'
-
-export class ApiError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly code?: string,
-  ) {
-    super(message)
-    this.name = 'ApiError'
-  }
-}
-
-async function request<T>(path: string, init?: RequestInit, timeout = 60_000): Promise<T> {
-  let response: Response
-  try {
-    response = await fetch(path, {
-      ...init,
-      headers: { Accept: 'application/json', ...init?.headers },
-      signal: init?.signal ?? AbortSignal.timeout(timeout),
-    })
-  } catch {
-    throw new ApiError('连接失败或请求超时。请重新读取本场状态确认操作结果。', 0)
-  }
-  if (!response.ok) {
-    const body = await response.json().catch(() => null) as {
-      detail?: { message?: string; code?: string }
-    } | null
-    const fallback: Record<number, string> = {
-      404: '场次或计划已不存在。',
-      409: '本场状态已变化，请刷新后再操作。',
-      422: '输入不符合要求，请检查后重试。',
-      503: '服务暂不可用，请检查数据库与模型配置。',
-    }
-    throw new ApiError(
-      body?.detail?.message ?? fallback[response.status] ?? '操作未完成，请稍后重试。',
-      response.status,
-      body?.detail?.code,
-    )
-  }
-  if (response.status === 204) return undefined as T
-  return response.json() as Promise<T>
-}
-
-const json = (body: unknown): RequestInit => ({
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify(body),
-})
 
 export const interviewApi = {
   options: () => request<SessionOptions>('/interviews/options'),
@@ -106,15 +59,15 @@ export const interviewApi = {
         signal: AbortSignal.timeout(360_000),
       })
     } catch {
-      throw new ApiError('连接中断。回答可能已经保存，请先读取本场状态。', 0)
+      throw new RequestError('连接中断。回答可能已经保存，请先读取本场状态。', 0)
     }
     if (!response.ok) {
       const body = await response.json().catch(() => null) as {
         detail?: { message?: string; code?: string }
       } | null
-      throw new ApiError(body?.detail?.message ?? '回答未能提交。', response.status, body?.detail?.code)
+      throw new RequestError(body?.detail?.message ?? '回答未能提交。', response.status, body?.detail?.code)
     }
-    if (!response.body) throw new ApiError('服务没有返回可读取的数据流。', 0)
+    if (!response.body) throw new RequestError('服务没有返回可读取的数据流。', 0)
 
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
@@ -133,7 +86,7 @@ export const interviewApi = {
         finalState = JSON.parse(payload) as InterviewSession
       } else if (eventName === 'error') {
         const error = JSON.parse(payload) as { message?: string; code?: string }
-        throw new ApiError(error.message ?? '下一步生成失败。', 0, error.code)
+        throw new RequestError(error.message ?? '下一步生成失败。', 0, error.code)
       }
       eventName = 'message'
       data = []
@@ -161,7 +114,7 @@ export const interviewApi = {
       await reader.cancel().catch(() => undefined)
       reader.releaseLock()
     }
-    if (!finalState) throw new ApiError('回答已提交，但下一步状态尚未确认。请刷新本场。', 0, 'state_missing')
+    if (!finalState) throw new RequestError('回答已提交，但下一步状态尚未确认。请刷新本场。', 0, 'state_missing')
     return finalState
   },
 }

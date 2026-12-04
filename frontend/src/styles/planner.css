@@ -153,11 +153,25 @@
 :where(.planner-page) .source-option strong { color: var(--ink); font-size: 13px; }
 :where(.planner-page) .source-option small { overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 :where(.planner-page) .source-option i { color: var(--muted-light); font: 600 11px var(--mono); font-style: normal; }
-:where(.planner-page) .second-source { margin-top: 20px; }
-:where(.planner-page) .question-source-list { max-height: 250px; overflow: auto; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); }
+:where(.planner-page) .second-source { margin-top: 20px; flex-wrap: wrap; }
+:where(.planner-page) .question-source-list { max-height: min(52vh, 460px); overflow: auto; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); }
 :where(.planner-page) .question-source { align-items: flex-start; }
 :where(.planner-page) .question-source span { flex: 1; color: var(--ink-secondary); font-size: 13px; line-height: 1.6; }
 :where(.planner-page) .question-source small { color: var(--muted-light); font: 11px var(--mono); }
+:where(.planner-page) .question-source-filters { grid-template-columns: minmax(160px, 1fr) minmax(180px, 1.6fr); margin-block: 14px; }
+:where(.planner-page) .question-range-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+:where(.planner-page) .question-category-actions { flex-wrap: wrap; }
+:where(.planner-page) .question-category-note,
+:where(.planner-page) .question-range-summary,
+:where(.planner-page) .question-extra-actions p { color: var(--muted); font-size: 12px; line-height: 1.8; }
+:where(.planner-page) .question-category-note { margin-block: 8px; }
+:where(.planner-page) .question-range-summary { margin-block: 10px; }
+:where(.planner-page) .question-selection-notice { margin-block: 10px; padding: 10px 12px; color: var(--accent-text); background: var(--accent-soft); font-size: 13px; line-height: 1.7; }
+:where(.planner-page) .question-range-empty { margin: 0; padding: 24px 16px; color: var(--muted); font-size: 13px; line-height: 1.8; }
+:where(.planner-page) .question-extra-actions { margin-top: 14px; color: var(--muted); font-size: 12px; }
+:where(.planner-page) .question-extra-actions summary { cursor: pointer; }
+:where(.planner-page) .question-extra-actions .source-actions { flex-wrap: wrap; }
+:where(.planner-page) .question-extra-actions summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 3px; }
 
 :where(.planner-page) .ratio-control {
   display: grid;
