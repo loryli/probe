@@ -6,7 +6,6 @@ import type {
   InterviewSession,
   SessionOptions,
   SessionReport,
-  SessionSummary,
   TurnAnalysisJob,
 } from '../types'
 
@@ -17,7 +16,6 @@ export function useInterview(basePath = '/interviews') {
   const router = useRouter()
   const sessionPath = (id?: string) => id ? `${basePath}/${id}` : basePath
   const options = ref<SessionOptions | null>(null)
-  const sessions = ref<SessionSummary[]>([])
   const session = ref<InterviewSession | null>(null)
   const report = ref<SessionReport | null>(null)
   const analyses = ref<TurnAnalysisJob[]>([])
@@ -32,8 +30,6 @@ export function useInterview(basePath = '/interviews') {
   const phase = ref<InterviewPhase>('idle')
   const pageBusy = ref(false)
   const reportBusy = ref(false)
-  const deleteBusy = ref(false)
-  const checkedSessionIds = ref<string[]>([])
   const error = ref('')
   const notice = ref('')
   const stream = ref<EventSource | null>(null)
@@ -179,7 +175,7 @@ export function useInterview(basePath = '/interviews') {
     } catch (cause) {
       if (token !== readGeneration || sessionId.value !== id) return
       error.value = cause instanceof Error ? cause.message : '读取本场失败。'
-      if (phase.value === 'recovering') phase.value = 'idle'
+      if (phase.value === 'recovering' || phase.value === 'loading') phase.value = 'idle'
     }
   }
 
@@ -232,18 +228,22 @@ export function useInterview(basePath = '/interviews') {
     pageBusy.value = true
     error.value = ''
     try {
-      const [nextOptions, page] = await Promise.all([interviewApi.options(), interviewApi.list()])
+      if (sessionId.value) {
+        // 已有场次直接恢复；计划有效性和全部资料已经在场次创建时冻结。
+        phase.value = 'loading'
+        await Promise.all([
+          loadSession(sessionId.value),
+          interviewApi.options(false).then((next) => { if (!disposed) options.value = next }),
+        ])
+        return
+      }
+      const nextOptions = await interviewApi.options()
       options.value = nextOptions
       mode.value = nextOptions.model.configured ? 'model' : 'rule'
-      sessions.value = page.items
       const requestedPlan = typeof route.query.plan === 'string' ? route.query.plan : ''
       selectedPlan.value = availablePlans.value.some((plan) => plan.id === requestedPlan)
         ? requestedPlan
         : availablePlans.value[0]?.id ?? ''
-      if (sessionId.value) {
-        phase.value = 'loading'
-        await loadSession(sessionId.value)
-      }
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : '加载练习场失败。'
     } finally {
@@ -270,7 +270,6 @@ export function useInterview(basePath = '/interviews') {
       pendingStart.value = null
       answer.value = ''
       await router.push(sessionPath(session.value.id))
-      sessions.value = (await interviewApi.list()).items
       if (!session.value.current_turn && session.value.status === 'active' && !session.value.error_code) {
         phase.value = 'streaming'
         attachEvents(session.value.id)
@@ -323,10 +322,6 @@ export function useInterview(basePath = '/interviews') {
       notice.value = ''
       if (finalState.status === 'completed') await loadReport(finalState.id)
       void loadAnalyses(finalState.id)
-      // 最近场次列表不阻塞下一问的收音和播报，也不把列表读取失败视为回答失败。
-      void interviewApi.list().then((result) => {
-        if (!disposed && sessionId.value === active.id) sessions.value = result.items
-      }).catch(() => undefined)
     } catch (cause) {
       if (disposed || token !== mutationGeneration || sessionId.value !== active.id) return
       const message = cause instanceof RequestError ? cause.message : '连接中断，请读取本场状态。'
@@ -383,7 +378,6 @@ export function useInterview(basePath = '/interviews') {
         attachEvents(active.id)
       } else phase.value = 'idle'
       if (session.value.status === 'completed') await loadReport(active.id)
-      sessions.value = (await interviewApi.list()).items
     } catch (cause) {
       if (disposed || token !== mutationGeneration || sessionId.value !== active.id) return
       error.value = cause instanceof Error ? cause.message : '控制操作未完成。'
@@ -431,108 +425,6 @@ export function useInterview(basePath = '/interviews') {
     }
   }
 
-  function newSession() {
-    if (pageBusy.value) return
-    if (!confirmDiscard()) return
-    closeStream()
-    session.value = null
-    report.value = null
-    analyses.value = []
-    analysisError.value = ''
-    stopAnalysisPolling()
-    answer.value = ''
-    preservedAnswer.value = null
-    voiceDraftActive.value = false
-    liveText.value = ''
-    error.value = ''
-    notice.value = ''
-    phase.value = 'idle'
-    void router.push(sessionPath())
-  }
-
-  const recordPageSize = 20
-  const recordSessions = ref<SessionSummary[]>([])
-  const recordOffset = ref(0)
-  const recordTotal = ref(0)
-  const recordLoading = ref(false)
-  const recordError = ref('')
-
-  async function loadRecords(offset = recordOffset.value) {
-    if (recordLoading.value) return
-    recordLoading.value = true
-    recordError.value = ''
-    try {
-      let page = await interviewApi.list(offset, recordPageSize)
-      if (!page.items.length && offset > 0) {
-        const lastOffset = Math.max(0, Math.floor((page.total - 1) / recordPageSize) * recordPageSize)
-        page = await interviewApi.list(lastOffset, recordPageSize)
-      }
-      recordSessions.value = page.items
-      recordOffset.value = page.offset
-      recordTotal.value = page.total
-      checkedSessionIds.value = []
-    } catch (cause) {
-      recordError.value = cause instanceof Error ? cause.message : '无法读取历史记录。'
-    } finally {
-      recordLoading.value = false
-    }
-  }
-
-  async function deleteSessions(): Promise<boolean> {
-    const ids = [...checkedSessionIds.value]
-    if (!ids.length || deleteBusy.value || recordLoading.value) return false
-    if (recordSessions.value.some((item) => ids.includes(item.id) && item.status === 'active')) {
-      recordError.value = '进行中的场次需先结束或暂停，才能删除。'
-      return false
-    }
-    const currentDeleted = !!session.value && ids.includes(session.value.id)
-    const confirmed = window.confirm(
-      `永久删除选中的 ${ids.length} 场练习记录？\n\n`
-      + '全部问答、目标进度、逐轮分析、记忆证据与整场复盘会一起删除，不可恢复；已确认的面试计划不受影响。'
-      + (currentDeleted ? '当前打开的场次与未提交的回答草稿也会一并丢弃。' : ''),
-    )
-    if (!confirmed) return false
-    deleteBusy.value = true
-    recordError.value = ''
-    error.value = ''
-    notice.value = ''
-    try {
-      const result = await interviewApi.remove(ids)
-      checkedSessionIds.value = []
-      recordSessions.value = recordSessions.value.filter((item) => !ids.includes(item.id))
-      recordTotal.value = Math.max(0, recordTotal.value - result.deleted)
-      if (currentDeleted) {
-        // 先清空草稿，避免路由守卫再次要求确认放弃。
-        closeStream()
-        answer.value = ''
-        preservedAnswer.value = null
-        voiceDraftActive.value = false
-        liveText.value = ''
-        session.value = null
-        report.value = null
-        analyses.value = []
-        analysisError.value = ''
-        stopAnalysisPolling()
-        phase.value = 'idle'
-        await router.push(sessionPath())
-      }
-      notice.value = `已删除 ${result.deleted} 场练习记录。`
-      sessions.value = sessions.value.filter((item) => !ids.includes(item.id))
-      await loadRecords()
-      try {
-        sessions.value = (await interviewApi.list()).items
-      } catch {
-        // 删除已完成，保留最近场次列表中尚未删除的条目。
-      }
-      return true
-    } catch (cause) {
-      recordError.value = cause instanceof RequestError ? cause.message : '删除记录失败，请刷新后重试。'
-      return false
-    } finally {
-      deleteBusy.value = false
-    }
-  }
-
   onBeforeRouteUpdate((to, from) => {
     if ((to.name !== from.name || to.params.sessionId !== from.params.sessionId) && !confirmDiscard()) return false
   })
@@ -572,14 +464,13 @@ export function useInterview(basePath = '/interviews') {
   })
 
   return {
-    options, sessions, session, report, analyses, analysisBusyIds, memoryBusyIds,
+    options, session, report, analyses, analysisBusyIds, memoryBusyIds,
     analysisError, analysisFor,
     selectedPlan, mode, answer, preservedAnswer, restoreAnswer, liveText, phase,
-    pageBusy, reportBusy, deleteBusy, checkedSessionIds, error, notice, sessionId, sessionPath,
+    pageBusy, reportBusy, error, notice, sessionId, sessionPath,
     currentQuestion, isLocked, canAnswer, voiceDraftActive,
     availablePlans, initialize, start, submitAnswer, retry, control, refresh,
     generateReport, loadSession, loadReport, loadAnalyses, retryAnalysis,
-    updateMemoryCandidate, newSession, deleteSessions,
-    recordSessions, recordOffset, recordTotal, recordPageSize, recordLoading, recordError, loadRecords,
+    updateMemoryCandidate,
   }
 }

@@ -4,82 +4,32 @@
 沿用原来那一层 async with session.begin()。
 """
 
-import asyncio
 import logging
-import re
-import time
-from collections.abc import Callable
 from dataclasses import dataclass
-from uuid import UUID, uuid4
+from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, func, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm.exc import StaleDataError
+from sqlalchemy import func, select
 
 from interview_assistant.ai.qwen import ModelError, QwenModel, configuration_status
-from interview_assistant.config import Settings
-from interview_assistant.database import Database, utc_now
 from interview_assistant.interview import rules, variety
-from interview_assistant.interview.models import (
-    InterviewReport,
-    InterviewSession,
-    InterviewTurn,
-)
+from interview_assistant.interview.models import InterviewSession, InterviewTurn
 from interview_assistant.interview.prompt import (
-    DECISION_SCHEMA_VERSION,
     OUTLINE_PROMPT_VERSION,
     OUTLINE_SCHEMA_VERSION,
-    PROMPT_VERSION,
-    QUESTION_SCHEMA_VERSION,
-    REPORT_PROMPT_VERSION,
-    REPORT_SCHEMA_VERSION,
-    decision_messages,
     outline_messages,
-    question_messages,
-    report_messages,
 )
 from interview_assistant.interview.schemas import (
     PROJECT_BASE_QUESTIONS,
-    AnswerSubmit,
-    DecisionDraft,
     ObjectiveProgress,
-    ObjectiveState,
     OutlineDraft,
     OutlineObjective,
     OutlineQuestion,
-    PlanOption,
-    QuestionDraft,
-    ReportContent,
-    ReportCreate,
-    ReportDraft,
-    ReportEvaluation,
-    ReportRead,
-    SessionBatchDelete,
-    SessionControl,
-    SessionCreate,
-    SessionList,
-    SessionOptions,
     SessionOutline,
     SessionProgress,
-    SessionRead,
-    SessionSummary,
-    TurnDecision,
-    TurnRead,
 )
-from interview_assistant.planner.models import InterviewPlan
-from interview_assistant.planner.schemas import (
-    PlanInputs,
-    PlanRuntime,
-    PlanRuntimeObjective,
-    SnapshotQuestion,
-)
-from interview_assistant.planner.service import PlannerError, PlannerService
-from interview_assistant.planner.text import plain_text
-from typing import TYPE_CHECKING
-
-from interview_assistant.interview.errors import InterviewError
 from interview_assistant.interview.timing import active_seconds, source_seconds
+from interview_assistant.planner.schemas import PlanRuntime, PlanRuntimeObjective, SnapshotQuestion
+from interview_assistant.planner.text import plain_text
 
 if TYPE_CHECKING:
     from interview_assistant.interview.service import InterviewService
@@ -162,7 +112,7 @@ class QuestioningService:
         if not configuration_status(self.owner.settings)["configured"]:
             logger.info("Interview outline skipped; model not configured session_id=%s", session_id)
             return SessionOutline(source="fallback")
-        model = QwenModel(self.owner.settings)
+        model = QwenModel(self.owner.settings, client=self.owner.session.info.get("model_client"))
         async with self.owner.session.begin():
             row = await self.owner.require_session(session_id)
             turns = await self.owner.turns(session_id)
@@ -289,8 +239,14 @@ class QuestioningService:
         self._bank_orders[(session_id, objective.id)] = ordered
         return ordered
 
-    async def _question_usage(self, plan_id: str, session_id: str) -> dict[str, int]:
+    async def _question_usage(
+        self, plan_id: str, session_id: str, runtime: PlanRuntime,
+    ) -> dict[str, int]:
         """同计划其他场次每题被问过几次；用于把没问过的题排到前面。"""
+        if not any(item.source == "question_bank" and item.bank_queue_ids is None
+                   for item in runtime.objectives):
+            # 新计划已有冻结题目顺序；只有旧版动态排序需要历史用量。
+            return {}
         cached = self._usage.get((plan_id, session_id))
         if cached is not None:
             return cached

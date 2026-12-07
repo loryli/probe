@@ -1005,7 +1005,10 @@ class PlannerService:
 
         # 模型调用不持有数据库事务；一次 request_id 仅调用一次，不自动重试收费请求。
         assert snapshot is not None
-        model = QwenModel(self.settings) if mode == "model" else None
+        model = (
+            QwenModel(self.settings, client=self.session.info.get("model_client"))
+            if mode == "model" else None
+        )
         started = time.monotonic()
         output: PlanOutput | None = None
         error: ModelError | None = None

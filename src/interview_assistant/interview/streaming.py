@@ -14,16 +14,18 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import Request
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from interview_assistant.ai.qwen import ModelError
 from interview_assistant.config import Settings
 from interview_assistant.database import Database
 from interview_assistant.interview.errors import InterviewError
+from interview_assistant.interview.models import InterviewSession
 from interview_assistant.interview.schemas import SessionRead
 
 logger = logging.getLogger(__name__)
@@ -48,9 +50,11 @@ class LiveStream:
     running: bool = False
     done: bool = False
     snapshot: SessionRead | None = None
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
 
     def write(self, piece: str) -> None:
         self.text += piece
+        self.changed.set()
 
 
 class StreamBroker:
@@ -67,13 +71,14 @@ class StreamBroker:
         if live is None:
             live = LiveStream()
             self._live[key] = live
-            asyncio.get_running_loop().call_later(LIVE_TTL_SEC, self._expire, key)
+            asyncio.get_running_loop().call_later(LIVE_TTL_SEC, self._expire, key, live)
         return live
 
-    def _expire(self, key: str) -> None:
-        live = self._live.get(key)
-        if live is not None and live.running:
-            asyncio.get_running_loop().call_later(LIVE_TTL_SEC, self._expire, key)
+    def _expire(self, key: str, live: LiveStream) -> None:
+        if self._live.get(key) is not live:
+            return
+        if live.running:
+            asyncio.get_running_loop().call_later(LIVE_TTL_SEC, self._expire, key, live)
         else:
             self._live.pop(key, None)
 
@@ -81,6 +86,15 @@ class StreamBroker:
         task = asyncio.create_task(coroutine)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def close(self) -> None:
+        # 先停止使用模型连接池与数据库的任务，再由应用关闭共享资源。
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+        self._live.clear()
 
 
 broker = StreamBroker()
@@ -166,11 +180,13 @@ async def run_decision_stream(
             logger.exception("Interview stream snapshot failed; session_id=%s", session_id)
         # 快照就绪后才置为结束，避免订阅方在 snapshot 为空时提前收尾。
         live.done = True
+        live.changed.set()
 
 
 async def replay_frames(read: SessionRead) -> AsyncIterator[str]:
-    yield sse("ack", read.model_dump_json())
-    yield sse("state", read.model_dump_json())
+    snapshot = read.model_dump_json()
+    yield sse("ack", snapshot)
+    yield sse("state", snapshot)
 
 
 async def answer_frames(
@@ -183,6 +199,7 @@ async def answer_frames(
     heartbeat = time.monotonic()
     deadline = heartbeat + 180
     while True:
+        live.changed.clear()
         if len(live.text) > offset:
             chunk = live.text[offset:]
             offset = len(live.text)
@@ -203,7 +220,11 @@ async def answer_frames(
         if now - heartbeat > 15:
             yield ": ping\n\n"
             heartbeat = now
-        await asyncio.sleep(0.04)
+        try:
+            # 有新内容即唤醒；空闲时只定期检查断线和心跳。
+            await asyncio.wait_for(live.changed.wait(), timeout=1)
+        except TimeoutError:
+            pass
     if live.snapshot is not None:
         yield sse("state", live.snapshot.model_dump_json())
     else:
@@ -216,16 +237,25 @@ async def answer_frames(
 async def stream_events(
     request: Request, database: Database, settings: Settings, session_id: str,
 ) -> AsyncIterator[str]:
-    """降级式轮询：只在快照变化时推送，收到可作答状态或出错后关闭。"""
+    """恢复连接只轮询版本号；版本变化时才读取、校验并序列化完整场次。"""
     from interview_assistant.interview.service import InterviewService
 
     deadline = time.monotonic() + 180
     heartbeat = time.monotonic()
-    last: tuple[object, ...] | None = None
+    last_revision: int | None = None
     while not await request.is_disconnected():
         try:
             async with database.sessions() as session:
-                read = await InterviewService(session, settings).get(session_id)
+                async with session.begin():
+                    revision = await session.scalar(select(InterviewSession.revision).where(
+                        InterviewSession.id == session_id,
+                    ))
+                if revision is None:
+                    raise InterviewError("session_not_found", "面试场次不存在", 404)
+                read = (
+                    await InterviewService(session, settings).get(session_id)
+                    if revision != last_revision else None
+                )
         except InterviewError as error:
             payload = json.dumps(
                 {"code": error.code, "message": error.message}, ensure_ascii=False,
@@ -235,13 +265,8 @@ async def stream_events(
         except SQLAlchemyError:
             yield 'event: error\ndata: {"code":"database_unavailable","message":"数据库暂不可用"}\n\n'
             return
-        signature = (
-            read.status, read.revision, len(read.turns),
-            read.current_turn.id if read.current_turn else None,
-            read.pending_turn_id, read.error_code,
-        )
-        if signature != last:
-            last = signature
+        if read is not None:
+            last_revision = read.revision
             yield f"event: state\ndata: {read.model_dump_json()}\n\n"
             heartbeat = time.monotonic()
             if read.status != "active" or read.current_turn is not None:

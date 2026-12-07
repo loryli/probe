@@ -447,7 +447,7 @@ class TurnAnalysisService:
             job_id = job.id
             attempt = current_attempt + 1
 
-        model = QwenModel(self.settings)
+        model = QwenModel(self.settings, client=self.session.info.get("model_client"))
         stage = "generate"
         try:
             draft = await model.generate(

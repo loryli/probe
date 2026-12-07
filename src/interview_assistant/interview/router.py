@@ -76,8 +76,9 @@ async def interview_error_handler(request: Request, error: Exception) -> JSONRes
             summary="读取可用的已确认计划与模型配置，不调用模型")
 async def session_options(
     session: SessionDependency, settings: SettingsDependency,
+    include_plans: bool = True,
 ) -> SessionOptions:
-    return await InterviewService(session, settings).options()
+    return await InterviewService(session, settings).options(include_plans=include_plans)
 
 
 @router.post(

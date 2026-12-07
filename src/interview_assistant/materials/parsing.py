@@ -227,7 +227,7 @@ class ResumeParser:
                 return
 
         # 模型调用不持有数据库事务；一次 request_id 仅发起一次调用，不自动重试收费请求。
-        model = QwenModel(self.settings)
+        model = QwenModel(self.settings, client=self.session.info.get("model_client"))
         output = None
         error: ModelError | None = None
         try:

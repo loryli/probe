@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import httpx2
@@ -51,14 +52,71 @@ def _raise_for_status(code: int) -> None:
         raise ModelError("model_upstream_error", "Qwen 服务返回错误，请稍后重试")
 
 
+def create_model_client(settings: Settings) -> httpx2.AsyncClient:
+    """应用共享连接池；调用结果、用量和超时仍由单次 QwenModel 持有。"""
+    return httpx2.AsyncClient(
+        follow_redirects=False,
+        trust_env=settings.qwen_trust_env,
+        transport=httpx2.AsyncHTTPTransport(
+            # 沿用仅连接失败重试；不重发已收到响应或正文的请求。
+            retries=2, trust_env=settings.qwen_trust_env,
+            limits=httpx2.Limits(keepalive_expiry=120),
+        ),
+    )
+
+
 class QwenModel:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, client: httpx2.AsyncClient | None = None) -> None:
         self.settings = settings
+        self.client = client
         self.usage = ModelUsage()
         self.elapsed_ms = 0
         self.first_token_ms = 0
         self.result: OutputModel | None = None
         self.finish_reason: str | None = None
+
+    @asynccontextmanager
+    async def _client(self) -> AsyncIterator[httpx2.AsyncClient]:
+        if self.client is not None:
+            yield self.client
+        else:
+            # 独立工具与测试不依赖 FastAPI 生命周期。
+            async with create_model_client(self.settings) as client:
+                yield client
+
+    def _payload(
+        self, messages: Sequence[ModelMessage], output_type: type[OutputModel], *,
+        stream: bool, temperature: float | None, max_tokens: int | None,
+        enable_thinking: bool | None,
+    ) -> dict[str, object]:
+        if not configuration_status(self.settings)["configured"]:
+            raise ModelError("model_not_configured", "请先在本地 .env 配置 Qwen API Key 和模型名称")
+        schema = json.dumps(output_type.model_json_schema(), ensure_ascii=False)
+        payload: dict[str, object] = {
+            "model": self.settings.qwen_model,
+            "messages": [{"role": message.role, "content": message.content} for message in messages]
+            + [{"role": "user", "content": "请仅返回符合以下 JSON Schema 的 JSON 对象：\n" + schema}],
+            "response_format": {"type": "json_object"},
+            "max_tokens": max_tokens or self.settings.qwen_max_output_tokens,
+            "stream": stream,
+        }
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
+        thinking = self.settings.qwen_enable_thinking if enable_thinking is None else enable_thinking
+        if thinking is not None:
+            payload["enable_thinking"] = thinking
+        if temperature is not None:
+            payload["temperature"] = temperature
+        return payload
+
+    def _record_usage(self, usage: object) -> None:
+        if isinstance(usage, dict):
+            for source, target in (
+                ("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
+            ):
+                value = usage.get(source)
+                if type(value) is int and value >= 0:
+                    setattr(self.usage, target, value)
 
     async def generate(
         self, *, messages: Sequence[ModelMessage], output_type: type[OutputModel],
@@ -69,40 +127,20 @@ class QwenModel:
     ) -> OutputModel:
         settings = self.settings
         timeout = timeout_seconds if timeout_seconds is not None else settings.qwen_timeout_seconds
-        if not configuration_status(settings)["configured"]:
-            raise ModelError("model_not_configured", "请先在本地 .env 配置 Qwen API Key 和模型名称")
+        payload = self._payload(
+            messages, output_type, stream=False, temperature=temperature,
+            max_tokens=max_tokens, enable_thinking=enable_thinking,
+        )
         assert settings.qwen_api_key is not None
-        schema = json.dumps(output_type.model_json_schema(), ensure_ascii=False)
-        payload: dict[str, object] = {
-            "model": settings.qwen_model,
-            "messages": [{"role": message.role, "content": message.content} for message in messages]
-            + [{"role": "user", "content": "请仅返回符合以下 JSON Schema 的 JSON 对象：\n" + schema}],
-            "response_format": {"type": "json_object"},
-            "max_tokens": max_tokens or settings.qwen_max_output_tokens,
-            "stream": False,
-        }
-        thinking = settings.qwen_enable_thinking if enable_thinking is None else enable_thinking
-        if thinking is not None:
-            payload["enable_thinking"] = thinking
-        if temperature is not None:
-            payload["temperature"] = temperature
         started = time.monotonic()
         response_started = False
         received_bytes = 0
         try:
             async with asyncio.timeout(timeout):
-                async with httpx2.AsyncClient(
-                    timeout=httpx2.Timeout(timeout, connect=10),
-                    follow_redirects=False,
-                    trust_env=settings.qwen_trust_env,
-                    # 只重试「连接未建立」的抖动：此时还没有收到任何正文，
-                    # 重发不会造成重复输出；已建立连接的失败仍按原样上抛。
-                    transport=httpx2.AsyncHTTPTransport(
-                        retries=2, trust_env=settings.qwen_trust_env,
-                    ),
-                ) as client:
+                async with self._client() as client:
                     async with client.stream(
                         "POST", settings.qwen_base_url + "/chat/completions", json=payload,
+                        timeout=httpx2.Timeout(timeout, connect=10),
                         headers={"Authorization": "Bearer " + settings.qwen_api_key.get_secret_value().strip()},
                     ) as response:
                         response_started = True
@@ -118,12 +156,7 @@ class QwenModel:
             data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError("Invalid response envelope")
-            usage = data.get("usage")
-            if isinstance(usage, dict):
-                for source, target in [("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")]:
-                    value = usage.get(source)
-                    if type(value) is int and value >= 0:
-                        setattr(self.usage, target, value)
+            self._record_usage(data.get("usage"))
             choices = data.get("choices")
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 raise ValueError("Missing choice")
@@ -174,25 +207,11 @@ class QwenModel:
         """
         settings = self.settings
         timeout = timeout_seconds if timeout_seconds is not None else settings.qwen_timeout_seconds
-        if not configuration_status(settings)["configured"]:
-            raise ModelError("model_not_configured", "请先在本地 .env 配置 Qwen API Key 和模型名称")
+        payload = self._payload(
+            messages, output_type, stream=True, temperature=temperature,
+            max_tokens=max_tokens, enable_thinking=enable_thinking,
+        )
         assert settings.qwen_api_key is not None
-        schema = json.dumps(output_type.model_json_schema(), ensure_ascii=False)
-        payload: dict[str, object] = {
-            "model": settings.qwen_model,
-            "messages": [{"role": message.role, "content": message.content} for message in messages]
-            + [{"role": "user", "content": "请仅返回符合以下 JSON Schema 的 JSON 对象：\n" + schema}],
-            "response_format": {"type": "json_object"},
-            "max_tokens": max_tokens or settings.qwen_max_output_tokens,
-            "stream": True,
-            # 最后一帧附带 token 用量；否则流式响应不返回 usage，落库统计为空。
-            "stream_options": {"include_usage": True},
-        }
-        thinking = settings.qwen_enable_thinking if enable_thinking is None else enable_thinking
-        if thinking is not None:
-            payload["enable_thinking"] = thinking
-        if temperature is not None:
-            payload["temperature"] = temperature
         started = time.monotonic()
         self.result = None
         self.finish_reason = None
@@ -202,18 +221,10 @@ class QwenModel:
         stream_done = False
         try:
             async with asyncio.timeout(timeout):
-                async with httpx2.AsyncClient(
-                    timeout=httpx2.Timeout(timeout, connect=10),
-                    follow_redirects=False,
-                    trust_env=settings.qwen_trust_env,
-                    # 只重试「连接未建立」的抖动：此时还没有收到任何正文，
-                    # 重发不会造成重复输出；已建立连接的失败仍按原样上抛。
-                    transport=httpx2.AsyncHTTPTransport(
-                        retries=2, trust_env=settings.qwen_trust_env,
-                    ),
-                ) as client:
+                async with self._client() as client:
                     async with client.stream(
                         "POST", settings.qwen_base_url + "/chat/completions", json=payload,
+                        timeout=httpx2.Timeout(timeout, connect=10),
                         headers={"Authorization": "Bearer " + settings.qwen_api_key.get_secret_value().strip()},
                     ) as response:
                         _raise_for_status(response.status_code)
@@ -241,15 +252,7 @@ class QwenModel:
                                     continue
                                 if not isinstance(frame, dict):
                                     continue
-                                usage = frame.get("usage")
-                                if isinstance(usage, dict):
-                                    for source, target in (
-                                        ("prompt_tokens", "input_tokens"),
-                                        ("completion_tokens", "output_tokens"),
-                                    ):
-                                        value = usage.get(source)
-                                        if type(value) is int and value >= 0:
-                                            setattr(self.usage, target, value)
+                                self._record_usage(frame.get("usage"))
                                 choices = frame.get("choices")
                                 if not isinstance(choices, list) or not choices:
                                     continue

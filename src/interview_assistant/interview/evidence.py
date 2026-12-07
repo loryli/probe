@@ -14,12 +14,18 @@ def valid_assessments(
     *, through_sequence: int,
 ) -> list[ProbeAssessment]:
     """只接受本目标、已保存候选人回答的逐字引用；开场与其他目标不能充数。"""
-    points = {point.id for point in objective.probe_points}
     answers = {
         str(turn.id): turn.text for turn in turns
         if turn.role == "candidate" and turn.objective_id == objective.id
         and turn.answers_turn_id and turn.sequence <= through_sequence
     }
+    return _valid_assessments(objective, assessments, answers)
+
+
+def _valid_assessments(
+    objective: PlanRuntimeObjective, assessments: list[ProbeAssessment], answers: dict[str, str],
+) -> list[ProbeAssessment]:
+    points = {point.id for point in objective.probe_points}
     accepted: dict[str, ProbeAssessment] = {}
     for item in assessments:
         if item.point_id not in points:
@@ -37,8 +43,14 @@ def evidence_ledger(
 ) -> list[ProbeAssessment]:
     """每个考察点只保留最近有效判定；后续 partial/uncertain 可撤销先前 covered。"""
     ledger: dict[str, ProbeAssessment] = {}
+    answers: dict[str, str] = {}
     for turn in sorted(turns, key=lambda item: item.sequence):
-        if turn.role != "candidate" or turn.objective_id != objective.id or not turn.decision_json:
+        if turn.role != "candidate" or turn.objective_id != objective.id:
+            continue
+        # 只累计已经走到的真实回答，后续轮次和其他目标仍不能作为当前判定依据。
+        if turn.answers_turn_id:
+            answers[str(turn.id)] = turn.text
+        if not turn.decision_json:
             continue
         raw = turn.decision_json.get("point_assessments", [])
         if not isinstance(raw, list):
@@ -49,7 +61,7 @@ def evidence_ledger(
                 parsed.append(ProbeAssessment.model_validate(item))
             except (ValidationError, TypeError):
                 continue
-        for item in valid_assessments(objective, parsed, turns, through_sequence=turn.sequence):
+        for item in _valid_assessments(objective, parsed, answers):
             ledger[item.point_id] = item
     return list(ledger.values())
 

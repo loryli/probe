@@ -11,14 +11,16 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
+from interview_assistant.ai.protocol import ModelMessage
 from interview_assistant.ai.qwen import ModelError, QwenModel, configuration_status
 from interview_assistant.config import Settings
 from interview_assistant.database import utc_now
 from interview_assistant.interview import rules, variety
+from interview_assistant.interview.analysis import TurnAnalysisService
+from interview_assistant.interview.errors import InterviewError, conflict
 from interview_assistant.interview.evidence import (
     coverage_complete, evidence_ledger, objective_history, valid_assessments,
 )
-from interview_assistant.interview.analysis import TurnAnalysisService
 from interview_assistant.interview.execution import check_execution_owner, execution_lease
 from interview_assistant.interview.models import (
     InterviewAnalysisJob,
@@ -28,34 +30,24 @@ from interview_assistant.interview.models import (
     MemoryEvidence,
     SessionObservation,
 )
+from interview_assistant.interview.opening import OpeningService
 from interview_assistant.interview.prompt import (
     DECISION_SCHEMA_VERSION,
-    OUTLINE_PROMPT_VERSION,
-    OUTLINE_SCHEMA_VERSION,
     PROMPT_VERSION,
     QUESTION_SCHEMA_VERSION,
-    REPORT_PROMPT_VERSION,
-    REPORT_SCHEMA_VERSION,
     decision_messages,
-    outline_messages,
     question_messages,
-    report_messages,
 )
+from interview_assistant.interview.questioning import NextTurn, QuestioningService
+from interview_assistant.interview.reporting import ReportService
 from interview_assistant.interview.schemas import (
-    PROJECT_BASE_QUESTIONS,
     AnswerSubmit,
     DecisionDraft,
     ObjectiveProgress,
     ObjectiveState,
-    OutlineDraft,
-    OutlineObjective,
-    OutlineQuestion,
     PlanOption,
     QuestionDraft,
-    ReportContent,
     ReportCreate,
-    ReportDraft,
-    ReportEvaluation,
     ReportRead,
     SessionBatchDelete,
     SessionControl,
@@ -69,20 +61,17 @@ from interview_assistant.interview.schemas import (
     TurnDecision,
     TurnRead,
 )
+from interview_assistant.interview.timing import (
+    active_seconds, close_pause, objective_seconds, settle_objectives,
+)
 from interview_assistant.planner.models import InterviewPlan
 from interview_assistant.planner.schemas import (
     PlanInputs,
     PlanRuntime,
     PlanRuntimeObjective,
-    SnapshotQuestion,
 )
 from interview_assistant.planner.service import PlannerError, PlannerService
 from interview_assistant.planner.text import plain_text
-from interview_assistant.interview.errors import InterviewError, conflict
-from interview_assistant.interview.questioning import NextTurn, QuestioningService
-from interview_assistant.interview.opening import OpeningService
-from interview_assistant.interview.reporting import ReportService
-from interview_assistant.interview.timing import active_seconds, close_pause, objective_seconds, settle_objectives
 
 logger = logging.getLogger(__name__)
 
@@ -100,18 +89,12 @@ class DecisionContext:
 
     runtime: PlanRuntime
     objective: PlanRuntimeObjective
-    state: ObjectiveProgress
-    progress: SessionProgress
-    question_text: str
     answer_text: str
-    recent: list[tuple[str, str]]
-    elapsed: int
-    remaining: int
     followups_remaining: int
     follow_up_allowed: bool
     base_remaining: int
     mode: str
-    messages: list[object]
+    messages: list[ModelMessage]
 
 
 class InterviewService:
@@ -127,14 +110,14 @@ class InterviewService:
 
     # ---------- 读取 ----------
 
-    async def options(self) -> SessionOptions:
+    async def options(self, *, include_plans: bool = True) -> SessionOptions:
         rows = list(await self.session.scalars(
             select(InterviewPlan).where(
                 InterviewPlan.deleted_at.is_(None),
                 InterviewPlan.status == "confirmed",
             ).order_by(InterviewPlan.confirmed_at.desc(), InterviewPlan.id)
             .limit(OPTION_PLAN_LIMIT)
-        ))
+        )) if include_plans else []
         plans: list[PlanOption] = []
         for row in rows:
             inputs = PlanInputs.model_validate(row.inputs_json)
@@ -532,11 +515,10 @@ class InterviewService:
                 mode = row.mode
                 plan_id = row.plan_id
                 outline = SessionOutline.model_validate(row.outline_json or {})
-                # 事务内先取历史用量与近期问题，块外的取题与出题只用缓存。
-                await self._question_usage(plan_id, session_id)
-                await self._avoid_questions(plan_id, session_id)
+                # 仅旧版题库顺序需要历史用量，在事务内读取后供取题复用。
+                await self.questions._question_usage(plan_id, session_id, runtime)
                 previous_statuses = [item.status for item in progress.objectives]
-                picked = self._next_pending(
+                picked = self.questions._next_pending(
                     runtime, progress, session_id=session_id,
                     preferred=self.opening.preferred_objective(runtime, progress, await self.turns(session_id)),
                 )
@@ -549,8 +531,8 @@ class InterviewService:
                 return
             objective, state = picked
             if objective.source == "question_bank":
-                snapshot = self._pick_bank(
-                    self._bank_order(plan_id, session_id, runtime, objective), state.cursor,
+                snapshot = self.questions._pick_bank(
+                    self.questions._bank_order(plan_id, session_id, runtime, objective), state.cursor,
                 )
                 if snapshot is None:
                     await self._mark(session_id, objective.id, "skipped")
@@ -562,13 +544,13 @@ class InterviewService:
                 ))
                 return
             # 骨架优先：命中就是零模型调用；缺失时只为这一个目标补一次。
-            outline_text = self._outline_question(outline, objective, state)
+            outline_text = self.questions._outline_question(outline, objective, state)
             if not outline_text and mode == "model":
-                await self._ensure_outline(session_id, objectives=[objective])
+                await self.questions._ensure_outline(session_id, objectives=[objective])
                 async with self.session.begin():
                     row = await self.require_session(session_id)
                     outline = SessionOutline.model_validate(row.outline_json or {})
-                outline_text = self._outline_question(outline, objective, state)
+                outline_text = self.questions._outline_question(outline, objective, state)
             if outline_text:
                 await self._open_turn(session_id, NextTurn(
                     objective_id=objective.id, source="project",
@@ -578,7 +560,7 @@ class InterviewService:
             if mode == "rule":
                 await self._open_turn(session_id, NextTurn(
                     objective_id=objective.id, source="project",
-                    text=self._project_question(
+                    text=self.questions._project_question(
                         runtime, objective, state, seed=variety.session_seed(session_id),
                     ), activate=True,
                 ))
@@ -606,9 +588,10 @@ class InterviewService:
                 "model_not_configured",
                 "请先配置 Qwen 密钥与模型；也可用规则模式重开一场",
             )
-        model = QwenModel(self.settings)
+        model = QwenModel(self.settings, client=self.session.info.get("model_client"))
         async with self.session.begin():
             row = await self.require_session(session_id)
+            avoid = await self.questions._avoid_questions(row.plan_id, session_id)
             introduction = self.opening.context(
                 SessionProgress.model_validate(row.progress_json), await self.turns(session_id),
             )
@@ -616,7 +599,7 @@ class InterviewService:
             draft = await model.generate(
                 messages=question_messages(
                     runtime=runtime, objective=objective, elapsed_sec=elapsed,
-                    avoid=self._avoid.get(session_id, []),
+                    avoid=avoid,
                     introduction=introduction,
                 ),
                 output_type=QuestionDraft,
@@ -814,7 +797,7 @@ class InterviewService:
             if (answer_turn is None or answer_turn.decision_json is not None
                     or answer_turn.objective_id is None):
                 return None
-            objective = self._objective(runtime, answer_turn.objective_id)
+            objective = self.questions._objective(runtime, answer_turn.objective_id)
             if objective is None:
                 return None
             state = progress.state(objective.id)
@@ -837,7 +820,7 @@ class InterviewService:
                 followups_remaining > 0 and remaining > -60
                 and objective_seconds(state, elapsed) < objective.time_budget_sec
             )
-            base_remaining = self._base_remaining(objective, state)
+            base_remaining = self.questions._base_remaining(objective, state)
             mode = row.mode
             answer_text = answer_turn.text
             asked = [
@@ -845,10 +828,9 @@ class InterviewService:
                 if item.role == "interviewer" and item.sequence < answer_turn.sequence
             ][-4:]
             # 同计划历史场次问过的问题一并给模型，避免跨场重复。
-            avoid = await self._avoid_questions(row.plan_id, session_id)
-            await self._question_usage(row.plan_id, session_id)
-            messages: list[object] = []
+            messages: list[ModelMessage] = []
             if mode != "rule" and runtime.resume_id is not None:
+                avoid = await self.questions._avoid_questions(row.plan_id, session_id)
                 messages = list(decision_messages(
                     runtime=runtime, objective=objective, state=state, progress=progress,
                     question_text=question_text, answer_text=answer_text, recent=recent,
@@ -862,9 +844,7 @@ class InterviewService:
                     evidence=[item.model_dump(mode="json") for item in evidence_ledger(objective, turns)],
                 ))
         return DecisionContext(
-            runtime=runtime, objective=objective, state=state, progress=progress,
-            question_text=question_text, answer_text=answer_text, recent=recent,
-            elapsed=elapsed, remaining=remaining,
+            runtime=runtime, objective=objective, answer_text=answer_text,
             followups_remaining=followups_remaining, follow_up_allowed=follow_up_allowed,
             base_remaining=base_remaining, mode=mode, messages=messages,
         )
@@ -917,11 +897,11 @@ class InterviewService:
                     "请先配置 Qwen 密钥与模型；也可用规则模式重开一场",
                 ))
                 return
-            model = QwenModel(self.settings)
+            model = QwenModel(self.settings, client=self.session.info.get("model_client"))
             started = time.monotonic()
             try:
                 async for _ in model.generate_stream(
-                    messages=context.messages,  # type: ignore[arg-type]
+                    messages=context.messages,
                     output_type=DecisionDraft,
                     prompt_version=PROMPT_VERSION,
                     schema_version=DECISION_SCHEMA_VERSION,
@@ -974,7 +954,7 @@ class InterviewService:
                         session_id, row.status, answer_turn.sequence, latest,
                     )
                     return
-                objective = self._objective(runtime, answer_turn.objective_id)
+                objective = self.questions._objective(runtime, answer_turn.objective_id)
                 if objective is None:
                     return
                 assessments = []
@@ -1019,9 +999,9 @@ class InterviewService:
                         state.followups, state.cursor, objective_seconds(state, elapsed),
                         objective.time_budget_sec,
                     )
-                base_remaining = self._base_remaining(objective, state)
+                base_remaining = self.questions._base_remaining(objective, state)
                 # 题库取题顺序依赖历史用量；在本事务内取一次即可。
-                await self._question_usage(row.plan_id, session_id)
+                await self.questions._question_usage(row.plan_id, session_id, runtime)
 
                 next_turn: NextTurn | None = None
                 action = "switch"
@@ -1053,12 +1033,12 @@ class InterviewService:
                     "".join(turn.text.split()).casefold() == "".join(spoken.split()).casefold()
                     for turn in turns if turn.role == "interviewer" and spoken
                 )
-                preferred = self._objective(runtime, decision.next_objective_id)
+                preferred = self.questions._objective(runtime, decision.next_objective_id)
                 switch_requested = (
                     not followup_requested and preferred is not None
                     and preferred.id != objective.id
                     and progress.state(preferred.id).status in {"pending", "active"}
-                    and self._base_remaining(preferred, progress.state(preferred.id)) > 0
+                    and self.questions._base_remaining(preferred, progress.state(preferred.id)) > 0
                 )
                 # 时间预算的运行时节奏：本目标已用满自身预算且还有其他未完成目标时，
                 # 基础题也不再留在本目标，交回下方 _next_turn 按题源份额选目标。
@@ -1076,8 +1056,8 @@ class InterviewService:
                 )
                 if runtime.resume_id is None:
                     # 纯题库模式不接受模型自拟追问，也不因某次回答达标跳过同组剩余原题。
-                    snapshot = self._pick_bank(
-                        self._bank_order(row.plan_id, session_id, runtime, objective), state.cursor,
+                    snapshot = self.questions._pick_bank(
+                        self.questions._bank_order(row.plan_id, session_id, runtime, objective), state.cursor,
                     ) if base_remaining > 0 else None
                     if snapshot is not None:
                         next_turn = NextTurn(objective.id, "question_bank", snapshot.question_text,
@@ -1100,8 +1080,8 @@ class InterviewService:
                 elif switch_requested:
                     state.status = "covered"
                 elif base_remaining > 0 and objective.source == "question_bank":
-                    snapshot = self._pick_bank(
-                        self._bank_order(row.plan_id, session_id, runtime, objective),
+                    snapshot = self.questions._pick_bank(
+                        self.questions._bank_order(row.plan_id, session_id, runtime, objective),
                         state.cursor,
                     )
                     if snapshot is not None:
@@ -1116,8 +1096,8 @@ class InterviewService:
                 elif base_remaining > 0:
                     next_turn = NextTurn(
                         objective.id, "project",
-                        self._outline_question(outline, objective, state)
-                        or self._project_question(
+                        self.questions._outline_question(outline, objective, state)
+                        or self.questions._project_question(
                             runtime, objective, state,
                             seed=variety.session_seed(session_id),
                         ),
@@ -1135,7 +1115,7 @@ class InterviewService:
                     created_turn = await self._create_turn(row, progress, next_turn)
                     saved_question = created_turn.text
                 else:
-                    picked = await self._next_turn(
+                    picked = await self.questions._next_turn(
                         runtime, progress, outline=outline,
                         plan_id=row.plan_id, session_id=session_id,
                         preferred=preferred.id if switch_requested and preferred is not None else "",
@@ -1347,7 +1327,7 @@ class InterviewService:
         except StaleDataError:
             raise conflict() from None
 
-    # ---------- 组合对象薄委托：实现见 questioning.py / reporting.py ----------
+    # ---------- 复盘公共入口 ----------
 
     async def get_report(self, session_id: str) -> ReportRead | None:
         return await self.reports.get_report(session_id)
@@ -1356,96 +1336,3 @@ class InterviewService:
         self, session_id: str, payload: ReportCreate,
     ) -> tuple[ReportRead, bool]:
         return await self.reports.report(session_id, payload)
-
-    async def _ensure_outline(
-        self, session_id: str, *,
-        objectives: list[PlanRuntimeObjective] | None = None,
-        limit: int | None = None,
-    ) -> None:
-        return await self.questions._ensure_outline(
-            session_id, objectives=objectives, limit=limit,
-        )
-
-    async def _build_outline(
-        self, session_id: str, runtime: PlanRuntime, mode: str,
-        targets: list[PlanRuntimeObjective],
-    ) -> SessionOutline:
-        return await self.questions._build_outline(session_id, runtime, mode, targets)
-
-    def _rule_outline(
-        self, session_id: str, runtime: PlanRuntime,
-        targets: list[PlanRuntimeObjective],
-    ) -> SessionOutline:
-        return self.questions._rule_outline(session_id, runtime, targets)
-
-    def _outline_question(
-        self, outline: SessionOutline, objective: PlanRuntimeObjective,
-        state: ObjectiveProgress,
-    ) -> str:
-        return self.questions._outline_question(outline, objective, state)
-
-    @staticmethod
-    def _objective(
-        runtime: PlanRuntime, objective_id: str | None,
-    ) -> PlanRuntimeObjective | None:
-        return QuestioningService._objective(runtime, objective_id)
-
-    @staticmethod
-    def _base_remaining(
-        objective: PlanRuntimeObjective, state: ObjectiveProgress,
-    ) -> int:
-        return QuestioningService._base_remaining(objective, state)
-
-    def _bank_order(
-        self, plan_id: str, session_id: str,
-        runtime: PlanRuntime, objective: PlanRuntimeObjective,
-    ) -> list[SnapshotQuestion]:
-        return self.questions._bank_order(plan_id, session_id, runtime, objective)
-
-    async def _question_usage(self, plan_id: str, session_id: str) -> dict[str, int]:
-        return await self.questions._question_usage(plan_id, session_id)
-
-    async def _avoid_questions(self, plan_id: str, session_id: str) -> list[str]:
-        return await self.questions._avoid_questions(plan_id, session_id)
-
-    @staticmethod
-    def _pick_bank(
-        order: list[SnapshotQuestion], cursor: int,
-    ) -> SnapshotQuestion | None:
-        return QuestioningService._pick_bank(order, cursor)
-
-    @staticmethod
-    def _objective_facts(
-        runtime: PlanRuntime, objective: PlanRuntimeObjective, *, seed: int = 0,
-    ) -> list[tuple[str, str, str]]:
-        return QuestioningService._objective_facts(runtime, objective, seed=seed)
-
-    def _project_question(
-        self, runtime: PlanRuntime, objective: PlanRuntimeObjective,
-        state: ObjectiveProgress, *, seed: int = 0,
-    ) -> str:
-        return self.questions._project_question(runtime, objective, state, seed=seed)
-
-    def _next_pending(
-        self, runtime: PlanRuntime, progress: SessionProgress,
-        *, session_id: str, preferred: str = "",
-    ) -> tuple[PlanRuntimeObjective, ObjectiveProgress] | None:
-        return self.questions._next_pending(
-            runtime, progress, session_id=session_id, preferred=preferred,
-        )
-
-    def _objective_order(
-        self, runtime: PlanRuntime, *, session_id: str,
-    ) -> list[PlanRuntimeObjective]:
-        return self.questions._objective_order(runtime, session_id=session_id)
-
-    async def _next_turn(
-        self, runtime: PlanRuntime, progress: SessionProgress, *,
-        outline: SessionOutline, plan_id: str, session_id: str,
-        preferred: str = "", fallback_text: str = "", exclude: str = "",
-    ) -> tuple[NextTurn, ObjectiveProgress] | None:
-        return await self.questions._next_turn(
-            runtime, progress, outline=outline, plan_id=plan_id,
-            session_id=session_id, preferred=preferred, fallback_text=fallback_text,
-            exclude=exclude,
-        )

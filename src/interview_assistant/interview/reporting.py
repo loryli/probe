@@ -3,91 +3,35 @@
 组合对象共享主服务的数据库会话与设置；模型调用仍在事务之外。
 """
 
-import asyncio
-import logging
-import re
-import time
-from collections.abc import Callable
-from dataclasses import dataclass
-from uuid import UUID, uuid4
+from typing import TYPE_CHECKING
+from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm.exc import StaleDataError
+from sqlalchemy import select
 
 from interview_assistant.ai.qwen import ModelError, QwenModel, configuration_status
-from interview_assistant.config import Settings
-from interview_assistant.database import Database, utc_now
-from interview_assistant.interview import rules, variety
+from interview_assistant.database import utc_now
+from interview_assistant.interview.errors import InterviewError
 from interview_assistant.interview.evidence import coverage_complete, evidence_ledger
-from interview_assistant.interview.models import (
-    InterviewAnalysisJob,
-    InterviewReport,
-    InterviewSession,
-    InterviewTurn,
-)
+from interview_assistant.interview.execution import check_execution_owner, execution_lease
+from interview_assistant.interview.models import InterviewAnalysisJob, InterviewReport, InterviewTurn
 from interview_assistant.interview.prompt import (
-    DECISION_SCHEMA_VERSION,
-    OUTLINE_PROMPT_VERSION,
-    OUTLINE_SCHEMA_VERSION,
-    PROMPT_VERSION,
-    QUESTION_SCHEMA_VERSION,
-    REPORT_PROMPT_VERSION,
-    REPORT_SCHEMA_VERSION,
-    decision_messages,
-    outline_messages,
-    question_messages,
-    report_messages,
+    REPORT_PROMPT_VERSION, REPORT_SCHEMA_VERSION, report_messages,
 )
 from interview_assistant.interview.schemas import (
-    PROJECT_BASE_QUESTIONS,
-    AnswerSubmit,
-    DecisionDraft,
-    ObjectiveProgress,
-    ObjectiveState,
-    OutlineDraft,
-    OutlineObjective,
-    OutlineQuestion,
-    PlanOption,
-    QuestionDraft,
     ReportContent,
     ReportCreate,
     ReportDraft,
     ReportEvaluation,
     ReportRead,
-    SessionBatchDelete,
-    SessionControl,
-    SessionCreate,
-    SessionList,
-    SessionOptions,
-    SessionOutline,
     SessionProgress,
-    SessionRead,
-    SessionSummary,
     TurnAnalysisDraft,
-    TurnDecision,
-    TurnRead,
 )
-from interview_assistant.planner.models import InterviewPlan
-from interview_assistant.planner.schemas import (
-    PlanInputs,
-    PlanRuntime,
-    PlanRuntimeObjective,
-    SnapshotQuestion,
-)
-from interview_assistant.planner.service import PlannerError, PlannerService
+from interview_assistant.planner.schemas import PlanRuntime
 from interview_assistant.planner.text import plain_text
-from typing import TYPE_CHECKING
-
-from interview_assistant.interview.errors import InterviewError
-from interview_assistant.interview.execution import check_execution_owner, execution_lease
 
 if TYPE_CHECKING:
     from interview_assistant.interview.service import InterviewService
-
-logger = logging.getLogger(__name__)
 
 # 复盘要一次输出逐目标评价、证据轮次与改进建议，单独给足输出额度。
 REPORT_MAX_TOKENS = 2000
@@ -207,7 +151,7 @@ class ReportService:
         self, runtime: PlanRuntime, rounds: list[dict[str, object]], elapsed_sec: int,
     ) -> tuple[ReportContent | None, ModelError | None]:
         """调用模型生成复盘；失败返回错误而不是抛出，让调用方落库 failed 行。"""
-        model = QwenModel(self.owner.settings)
+        model = QwenModel(self.owner.settings, client=self.owner.session.info.get("model_client"))
         try:
             draft = await model.generate(
                 messages=report_messages(

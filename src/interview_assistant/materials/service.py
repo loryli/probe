@@ -258,7 +258,11 @@ class MaterialService:
         if search:
             conditions.append(Resume.name.contains(search, autoescape=True))
         total = await self.session.scalar(select(func.count()).select_from(Resume).where(*conditions))
-        rows = await self.session.scalars(select(Resume).where(*conditions).order_by(
+        rows = await self.session.execute(select(
+            Resume.id, Resume.name, Resume.source_file_name, Resume.document_id,
+            Resume.is_active, Resume.content_version, Resume.revision,
+            Resume.created_at, Resume.updated_at,
+        ).where(*conditions).order_by(
             Resume.created_at.desc(), Resume.id
         ).limit(limit).offset(offset))
         return ResumeList(items=[ResumeSummary.model_validate(row) for row in rows],
@@ -302,7 +306,11 @@ class MaterialService:
 
     async def history(self, resume_id: str, limit: int, offset: int) -> VersionList:
         resume = await self.require_resume(resume_id)
-        rows = await self.session.scalars(select(ResumeVersion).where(
+        rows = await self.session.execute(select(
+            ResumeVersion.resume_id, ResumeVersion.version, ResumeVersion.name,
+            ResumeVersion.source_file_name, ResumeVersion.document_id,
+            ResumeVersion.content_sha256, ResumeVersion.created_at,
+        ).where(
             ResumeVersion.resume_id == resume_id
         ).order_by(ResumeVersion.version.desc()).limit(limit).offset(offset))
         return VersionList(items=[VersionSummary.model_validate(row) for row in rows],
@@ -315,8 +323,12 @@ class MaterialService:
         return list(rows)
 
     async def project_read(self, project: Project) -> ProjectRead:
+        return self._project_read(project, await self.facts(project.id))
+
+    @staticmethod
+    def _project_read(project: Project, facts: list[ProjectFact]) -> ProjectRead:
         values = {name: getattr(project, name) for name in ProjectRead.model_fields if name != "facts"}
-        values["facts"] = [FactRead.model_validate(fact) for fact in await self.facts(project.id)]
+        values["facts"] = [FactRead.model_validate(fact) for fact in facts]
         return ProjectRead.model_validate(values)
 
     async def replace_facts(self, project: Project, facts: list[FactInput]) -> None:
@@ -381,10 +393,18 @@ class MaterialService:
         await self.require_resume(resume_id)
         conditions = [Project.resume_id == resume_id, Project.deleted_at.is_(None)]
         total = await self.session.scalar(select(func.count()).select_from(Project).where(*conditions))
-        rows = await self.session.scalars(select(Project).where(*conditions).order_by(
+        rows = list(await self.session.scalars(select(Project).where(*conditions).order_by(
             Project.created_at.desc(), Project.id
-        ).limit(limit).offset(offset))
-        return ProjectList(items=[await self.project_read(row) for row in rows],
+        ).limit(limit).offset(offset)))
+        grouped: dict[str, list[ProjectFact]] = {}
+        if rows:
+            facts = await self.session.scalars(select(ProjectFact).where(
+                ProjectFact.project_id.in_([row.id for row in rows]),
+                ProjectFact.deleted_at.is_(None),
+            ).order_by(ProjectFact.project_id, ProjectFact.position))
+            for fact in facts:
+                grouped.setdefault(fact.project_id, []).append(fact)
+        return ProjectList(items=[self._project_read(row, grouped.get(row.id, [])) for row in rows],
                            total=total or 0, limit=limit, offset=offset)
 
     async def update_project(

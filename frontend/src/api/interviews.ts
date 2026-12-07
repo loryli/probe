@@ -10,7 +10,9 @@ import type {
 } from '../types'
 
 export const interviewApi = {
-  options: () => request<SessionOptions>('/interviews/options'),
+  options: (includePlans = true) => request<SessionOptions>(
+    `/interviews/options${includePlans ? '' : '?include_plans=false'}`,
+  ),
   list: (offset = 0, limit = 20) => request<SessionPage>(`/interviews?limit=${limit}&offset=${offset}`),
   remove: (ids: string[]) => request<{ deleted: number }>(
     '/interviews/batch-delete', json({ session_ids: ids }),
