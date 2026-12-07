@@ -1,15 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import MarkdownText from '../components/MarkdownText.vue'
-import { onBeforeRouteLeave } from 'vue-router'
+import AppDialog from '../components/AppDialog.vue'
+import { questionApi, questionCapabilities, type Question, type Category } from '../api/questions'
+import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { apiRequest, patchJson, postJson, withIdempotencyKey } from '../api/common'
 
-interface Question { id: string; question_text: string; standard_answer_text: string; user_notes: string; source: string; category_id: string | null; is_active: boolean; content_version: number; revision: number; created_at: string; updated_at: string }
-interface Category { id: string; name: string; revision: number; question_count: number }
-interface Preview { id: string; file_name: string; status: 'draft' | 'confirmed'; candidates: Array<{ index: number; question_text: string; standard_answer_text: string; raw_text: string; start_line: number; end_line: number; warnings: string[]; recommended: boolean }>; warnings: string[]; selected_indices: number[] }
+interface Preview { id: string; file_name: string; status: 'draft' | 'confirmed'; candidates: Array<{ index: number; question_text: string; standard_answer_text: string; raw_text: string; start_line: number; end_line: number; heading_path?: string[]; warnings: string[]; recommended: boolean }>; warnings: string[]; selected_indices: number[] }
 interface SourceRead { import_id: string; file_name: string; content_sha256: string; parser_version: string; candidate: { raw_text: string; start_line: number; end_line: number; heading_path: string[] } }
 
+const route = useRoute()
 const questions = ref<Question[]>([])
+const loading = ref(false)
+const importConfirmationStarted = ref(false)
+const importOpen = computed({ get: () => Boolean(importPreview.value), set: (value: boolean) => { if (!value) closeImport() } })
+let listGeneration = 0
+let searchTimer: number | undefined
 const categories = ref<Category[]>([])
 const uncategorizedCount = ref(0)
 const selected = ref<Question | null>(null)
@@ -18,9 +24,9 @@ const isNew = ref(false)
 const editing = ref(false)
 const dirty = ref(false)
 const busy = ref(false)
-const search = ref('')
-const activeFilter = ref('')
-const categoryFilter = ref('')
+const search = ref(String(route.query.search ?? ''))
+const activeFilter = ref(String(route.query.active ?? ''))
+const categoryFilter = ref(String(route.query.category ?? ''))
 const offset = ref(0)
 const total = ref(0)
 const pageSize = 30
@@ -56,12 +62,14 @@ const sourceRead = ref<SourceRead | null>(null)
 
 const categoryName = (id: string | null) => categories.value.find((item) => item.id === id)?.name ?? '未分类'
 const dirtyNow = computed(() => isNew.value || (editing.value && dirty.value))
+const questionCount = computed(() => categories.value.reduce((sum, item) => sum + item.question_count, uncategorizedCount.value))
+const reviewLink = computed(() => ({ path: '/review', query: { category: categoryFilter.value || undefined, search: search.value || undefined, active: activeFilter.value || undefined } }))
 const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
 function markDirty() { dirty.value = true }
 function confirmLeave() { return !dirtyNow.value || window.confirm('题目有未保存的修改，确定放弃吗？') }
 onBeforeRouteLeave(() => {
-  if (bulkBusy.value) return false
+  if (bulkBusy.value || busy.value || importBusy.value) return false
   if (!confirmLeave()) return false
   return !importPreview.value || window.confirm('Markdown 导入预览和当前选择尚未确认，离开后需要重新生成预览。继续吗？')
 })
@@ -74,6 +82,7 @@ function setQuestion(question: Question | null, create = false) {
   dirty.value = false
   detailTab.value = 'answer'
   history.value = []
+  sourceRead.value = null
   draft.value = question ? {
     question_text: question.question_text, standard_answer_text: question.standard_answer_text,
     user_notes: question.user_notes, is_active: question.is_active, category_id: question.category_id ?? '',
@@ -81,34 +90,35 @@ function setQuestion(question: Question | null, create = false) {
 }
 
 async function loadCategories() {
-  const result = await apiRequest<{ items: Category[]; uncategorized_count: number }>('/question-bank/categories')
+  const result = await questionApi.categories()
   categories.value = result.items
   uncategorizedCount.value = result.uncategorized_count
 }
 async function loadQuestions() {
-  const params = new URLSearchParams({ limit: String(pageSize), offset: String(offset.value) })
-  if (search.value.trim()) params.set('search', search.value.trim())
-  if (activeFilter.value) params.set('is_active', activeFilter.value)
-  if (categoryFilter.value === 'none') params.set('uncategorized', 'true')
-  else if (categoryFilter.value) params.set('category_id', categoryFilter.value)
-  const result = await apiRequest<{ items: Question[]; total: number }>(`/question-bank/questions?${params}`)
-  questions.value = result.items
-  total.value = result.total
-  if (selected.value) {
-    const current = result.items.find((item) => item.id === selected.value?.id)
-    if (current && !dirtyNow.value) setQuestion(current)
-  }
-  if (!selected.value && !isNew.value && result.items.length) setQuestion(result.items[0])
+  const token = ++listGeneration
+  loading.value = true; error.value = ''
+  try {
+    const result = await questionApi.list({ category: categoryFilter.value, search: search.value, active: activeFilter.value }, offset.value, pageSize)
+    if (token !== listGeneration) return
+    questions.value = result.items; total.value = result.total
+    if (!dirtyNow.value) {
+      const current = result.items.find(item => item.id === selected.value?.id)
+      setQuestion(current ?? result.items[0] ?? null)
+    }
+  } catch (cause) { if (token === listGeneration) error.value = cause instanceof Error ? cause.message : '读取题目失败。' }
+  finally { if (token === listGeneration) loading.value = false }
 }
 async function reload() {
   error.value = ''
   try { await Promise.all([loadCategories(), loadQuestions()]) }
   catch (cause) { error.value = cause instanceof Error ? cause.message : '读取题库失败。' }
 }
-watch([search, activeFilter, categoryFilter], () => { offset.value = 0; checkedIds.value = []; queryVersion.value++ })
-watch(queryVersion, () => { void loadQuestions().catch((cause: unknown) => { error.value = cause instanceof Error ? cause.message : '读取题目失败。' }) })
+watch([search, activeFilter, categoryFilter], () => { listGeneration++; offset.value = 0; checkedIds.value = []; queryVersion.value++ })
+watch(queryVersion, () => { window.clearTimeout(searchTimer); searchTimer = window.setTimeout(() => void loadQuestions(), 180) })
+onBeforeUnmount(() => { listGeneration++; window.clearTimeout(searchTimer) })
 
 async function save() {
+  if (busy.value) return
   if (!draft.value.question_text.trim()) { error.value = '题干不能为空。'; return }
   busy.value = true; error.value = ''
   try {
@@ -138,7 +148,7 @@ async function save() {
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '保存失败。' }
   finally { busy.value = false }
 }
-function cancelEdit() { if (!confirmLeave()) return; if (isNew.value) setQuestion(null); else if (selected.value) setQuestion(selected.value) }
+function cancelEdit() { if (isNew.value) setQuestion(null); else if (selected.value) setQuestion(selected.value) }
 async function removeQuestion() {
   if (!selected.value || !window.confirm('删除题目？历史版本和来源引用会保留。')) return
   try {
@@ -148,13 +158,15 @@ async function removeQuestion() {
 }
 async function loadHistory() {
   if (!selected.value) return
+  const id = selected.value.id
   detailTab.value = 'history'
-  try { history.value = (await apiRequest<{ items: typeof history.value }>(`/question-bank/questions/${selected.value.id}/versions`)).items }
+  try { const result = await apiRequest<{ items: typeof history.value }>(`/question-bank/questions/${id}/versions`); if (selected.value?.id === id) history.value = result.items }
   catch (cause) { error.value = cause instanceof Error ? cause.message : '读取历史版本失败。' }
 }
 async function loadSource() {
   if (!selected.value) return
-  try { sourceRead.value = await apiRequest<SourceRead>(`/question-bank/questions/${selected.value.id}/source`); detailTab.value = 'source' }
+  const id = selected.value.id
+  try { const result = await apiRequest<SourceRead>(`/question-bank/questions/${id}/source`); if (selected.value?.id === id) { sourceRead.value = result; detailTab.value = 'source' } }
   catch (cause) { error.value = cause instanceof Error ? cause.message : '读取来源失败。' }
 }
 async function createCategory() {
@@ -232,7 +244,7 @@ async function bulkDelete() {
   finally { bulkBusy.value = false }
 }
 async function acceptFile(file?: File) {
-  if (!file) return
+  if (!file || importBusy.value) return
   if (!/\.(md|markdown)$/i.test(file.name)) { error.value = '请选择 .md 或 .markdown 文件。'; return }
   if (file.size > 1024 * 1024) { error.value = 'Markdown 文件最多 1 MiB。'; return }
   importPreview.value = null; error.value = ''
@@ -249,13 +261,14 @@ async function createImportPreview() {
     const strategy = importStrategy.value === 'h2' ? 'heading_2' : importStrategy.value === 'h3' ? 'heading_3' : importStrategy.value
     const preview = await apiRequest<Preview>('/question-bank/imports', postJson({ ...importSource.value, strategy }), 60_000)
     importPreview.value = preview
+    importConfirmationStarted.value = preview.status === 'confirmed'
     selectedIndices.value = preview.selected_indices
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '生成导入预览失败。' }
   finally { importBusy.value = false }
 }
 async function confirmImport() {
-  if (!importPreview.value || !selectedIndices.value.length) return
-  importBusy.value = true; error.value = ''
+  if (importBusy.value || !importPreview.value || !selectedIndices.value.length) return
+  importBusy.value = true; importConfirmationStarted.value = true; error.value = ''
   try {
     await apiRequest(`/question-bank/imports/${importPreview.value.id}/confirm`, postJson({ selected_indices: selectedIndices.value }), 60_000)
     message.value = `已导入 ${selectedIndices.value.length} 道题。`
@@ -266,32 +279,44 @@ async function confirmImport() {
 function selectAll(recommended = false) {
   selectedIndices.value = importPreview.value?.candidates.filter((item) => !recommended || item.recommended).map((item) => item.index) ?? []
 }
-onMounted(() => { void reload() })
+function closeImport() {
+  if (importBusy.value) return
+  if (importPreview.value && !window.confirm('关闭导入预览？未确认的选择不会创建题目，结果未知的确认可通过重新上传相同文件读取。')) return
+  importPreview.value = null
+}
+onMounted(async () => {
+  await reload()
+  if (typeof route.query.question === 'string' && !questions.value.some(item => item.id === route.query.question)) {
+    try { setQuestion(await apiRequest<Question>(`/question-bank/questions/${encodeURIComponent(route.query.question)}`)) }
+    catch (cause) { error.value = cause instanceof Error ? cause.message : '未能读取指定题目。' }
+  } else if (typeof route.query.question === 'string') setQuestion(questions.value.find(item => item.id === route.query.question) ?? null)
+})
 </script>
 
 <template>
   <main class="work-page bank-page">
-    <div class="page-heading"><div><p class="eyebrow">YOUR KNOWLEDGE, IN YOUR WORDS</p><h1>个人题库</h1></div><div class="heading-actions" :inert="bulkBusy || undefined"><button class="button button-outline" type="button" :disabled="bulkBusy || busy" :aria-pressed="bulkMode" @click="toggleBulkMode()">{{ bulkMode ? '完成批量管理' : '批量管理' }}</button><label class="button button-outline file-button">导入 Markdown<input type="file" accept=".md,.markdown,text/markdown" @change="acceptFile(($event.target as HTMLInputElement).files?.[0])" /></label><button class="button button-primary" type="button" @click="setQuestion(null, true)">＋ 新建题目</button></div></div>
-    <p v-if="bulkBusy" class="bulk-progress" role="status">正在处理所选题目，请稍候…</p><div class="bank-layout">
+    <div class="page-heading"><div><p class="eyebrow">YOUR KNOWLEDGE, IN YOUR WORDS</p><h1>题库复习</h1><p class="heading-intro">把整理过的知识，练习成自己的表达。</p></div><div class="heading-actions" :inert="bulkBusy || undefined"><RouterLink class="button button-primary" :aria-disabled="!total || loading" :to="reviewLink" @click="(!total || loading) && $event.preventDefault()">开始复习当前范围 →</RouterLink><button class="button button-outline" type="button" :disabled="bulkBusy || busy" :aria-pressed="bulkMode" @click="toggleBulkMode()">{{ bulkMode ? '完成批量管理' : '批量管理' }}</button><label class="button button-outline file-button">导入 Markdown<input type="file" :disabled="importBusy" accept=".md,.markdown,text/markdown" @change="acceptFile(($event.target as HTMLInputElement).files?.[0])" /></label><button class="button button-primary" type="button" @click="setQuestion(null, true)">＋ 新建题目</button></div></div>
+    <p v-if="importBusy && !importPreview" class="notice" role="status"><span class="spinner"></span> 正在读取 Markdown 并生成候选预览…</p><p v-if="bulkBusy" class="bulk-progress" role="status">正在处理所选题目，请稍候…</p><div class="bank-layout">
+      <aside class="bank-categories" :inert="bulkBusy || undefined"><p class="eyebrow">QUESTION COLLECTION</p><div class="category-rail"><button class="category-choice" :class="{ active: !categoryFilter }" @click="categoryFilter = ''"><span>全部题目</span><b>{{ questionCount }}</b></button><button v-for="category in categories" :key="category.id" class="category-choice" :class="{ active: categoryFilter === category.id }" @click="categoryFilter = category.id"><span>{{ category.name }}</span><b>{{ category.question_count }}</b></button><button class="category-choice uncategorized" :class="{ active: categoryFilter === 'none' }" @click="categoryFilter = 'none'"><span>未分类</span><b>{{ uncategorizedCount }}</b></button></div><button class="text-action" @click="categoryDialog = true">＋ 管理分类</button><div class="bank-source-filter"><label class="editor-label">文档来源<select class="input-control" disabled><option>全部来源</option></select></label><p class="quiet-copy">按文档筛选与分类层级待接入。</p></div></aside>
       <aside class="bank-index" :inert="bulkBusy || undefined">
         <div class="search-wrap"><span>⌕</span><input v-model="search" type="search" placeholder="搜索题干" aria-label="搜索题干" /></div>
         <div class="filter-row"><select v-model="activeFilter" aria-label="启用状态"><option value="">全部状态</option><option value="true">用于面试</option><option value="false">已停用</option></select><button class="small-add" type="button" title="新建分类" @click="categoryDialog = true">＋ 分类</button></div>
-        <div class="category-rail"><button class="category-choice" :class="{ active: !categoryFilter }" @click="categoryFilter = ''"><span>全部题目</span><b>{{ total }}</b></button><button v-for="category in categories" :key="category.id" class="category-choice" :class="{ active: categoryFilter === category.id }" @click="categoryFilter = category.id" @contextmenu.prevent="renameCategory(category)" @dblclick.prevent="renameCategory(category)"><span>{{ category.name }}</span><b>{{ category.question_count }}</b></button><button class="category-choice uncategorized" :class="{ active: categoryFilter === 'none' }" @click="categoryFilter = 'none'"><span>未分类</span><b>{{ uncategorizedCount }}</b></button></div>
+
         <fieldset v-if="bulkMode" class="bulk-tools" :disabled="bulkBusy || busy" :aria-busy="bulkBusy">
           <legend>管理当前页题目</legend>
           <label class="page-selection"><input type="checkbox" :checked="allPageSelected" :indeterminate="selectedQuestions.length > 0 && !allPageSelected" :disabled="!questions.length" @change="togglePageSelection()" />本页全选</label><span role="status">已选 {{ selectedQuestions.length }} / {{ questions.length }} 道</span>
           <label class="bulk-category">移动到<select v-model="moveCategory"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select></label>
           <button :disabled="!selectedQuestions.length" @click="bulkMove()">移动所选</button><button class="danger-action" :disabled="!selectedQuestions.length" @click="bulkDelete()">{{ bulkBusy ? '处理中…' : '删除所选' }}</button><button :disabled="!selectedQuestions.length" @click="checkedIds = []">清空选择</button><small>仅操作当前页；翻页或更换筛选会清空选择。</small>
         </fieldset>
-        <div class="list-caption"><span>题目索引</span><span>{{ total }} 条</span></div>
-        <div class="question-list">
+        <div class="list-caption"><span>当前范围 · {{ total }} 题</span><select aria-label="题目顺序" disabled><option>最近创建</option></select></div>
+        <div class="question-list" :aria-busy="loading"><p v-if="loading" class="quiet-copy list-loading" role="status"><span class="spinner"></span> 正在读取题目</p>
           <div v-for="(question, index) in questions" :key="question.id" class="question-row-wrap"><input v-if="bulkMode" v-model="checkedIds" :disabled="bulkBusy || busy" type="checkbox" :value="question.id" :aria-label="`选择题目 ${question.question_text}`"/><button class="question-row" :class="{ selected: selected?.id === question.id }" @click="setQuestion(question)"><span class="question-number">{{ String(offset + index + 1).padStart(2, '0') }}</span><span class="question-row-copy"><strong><MarkdownText inline :text="question.question_text" /></strong><small>{{ categoryName(question.category_id) }} <i>·</i> v{{ question.content_version }}</small></span><i class="active-mark" :class="{ off: !question.is_active }"></i></button></div>
-          <div v-if="!questions.length && !error" class="list-empty"><span>◌</span><strong>{{ search ? '没有找到匹配题目' : '从一道题开始' }}</strong><small>{{ search ? '试试缩短关键词或清除筛选。' : '导入 Markdown 或手动新建题目。' }}</small></div>
+          <div v-if="!loading && !questions.length && !error" class="list-empty"><span>◌</span><strong>{{ search ? '没有找到匹配题目' : categoryFilter ? '这个分类还没有题目' : '从一道题开始' }}</strong><small>{{ search ? '试试缩短关键词或清除筛选。' : '导入 Markdown 或手动新建题目。' }}</small></div>
         </div>
         <div class="pagination"><button type="button" :disabled="bulkBusy || offset === 0" @click="checkedIds = []; offset = Math.max(0, offset - pageSize); void loadQuestions()">← 上页</button><span>{{ Math.floor(offset / pageSize) + 1 }} / {{ pages }}</span><button type="button" :disabled="bulkBusy || offset + pageSize >= total" @click="checkedIds = []; offset += pageSize; void loadQuestions()">下页 →</button></div>
       </aside>
 
-      <section class="question-detail" :inert="bulkBusy || undefined">
+      <section class="question-detail" :inert="bulkBusy || busy || undefined">
         <div v-if="selected || isNew" class="detail-header"><div class="detail-meta"><span class="eyebrow">{{ isNew ? 'NEW QUESTION' : `QUESTION ${selected?.content_version?.toString().padStart(2, '0')}` }}</span><span v-if="!isNew" class="status-chip" :class="selected?.is_active ? 'chip-green' : 'chip-muted'">{{ selected?.is_active ? '用于面试' : '已停用' }}</span></div><div class="detail-tools"><button v-if="!isNew && !editing" class="text-action" @click="loadHistory()">版本历史</button><button v-if="!isNew && !editing" class="text-action danger-action" @click="removeQuestion()">删除</button><template v-if="editing"><button class="button button-outline button-small" :disabled="busy" @click="cancelEdit()">取消</button><button class="button button-primary button-small" :disabled="busy" @click="save()">{{ busy ? '保存中…' : '保存更改' }}</button></template><button v-else class="button button-primary button-small" @click="editing = true; dirty = false">编辑题目</button></div></div>
         <div v-if="selected || isNew" class="question-body">
           <template v-if="editing"><label class="editor-label" for="q-title">题干</label><textarea id="q-title" v-model="draft.question_text" class="question-title-input" rows="2" placeholder="写下要练习的问题" @input="markDirty()"></textarea><div class="editor-status"><label><input v-model="draft.is_active" type="checkbox" @change="markDirty()" /> 用于面试抽题</label><select v-model="draft.category_id" @change="markDirty()"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select></div><div class="editor-tabs"><span class="eyebrow">YOUR ANSWER</span></div><textarea v-model="draft.standard_answer_text" class="long-editor" placeholder="写下你认可的回答，支持 Markdown 与代码块。" @input="markDirty()"></textarea><label class="editor-label notes-label" for="q-notes">复习笔记</label><textarea id="q-notes" v-model="draft.user_notes" class="notes-editor" placeholder="个人提示或需要补充的角度" @input="markDirty()"></textarea></template>
@@ -301,8 +326,8 @@ onMounted(() => { void reload() })
       </section>
     </div>
 
-    <dialog :open="categoryDialog" class="simple-dialog" @click.self="categoryDialog = false"><form @submit.prevent="createCategory"><p class="eyebrow">ORGANIZE</p><h2>新建分类</h2><input v-model="newCategory" maxlength="60" placeholder="例如：系统设计" /><div class="dialog-actions"><button type="button" class="button button-outline" @click="categoryDialog = false">关闭</button><button class="button button-primary">创建分类</button></div><button v-if="emptyCategories.length" type="button" class="category-clean-action" :disabled="categoryCleanBusy" @click="cleanEmptyCategories()">{{ categoryCleanBusy ? '正在清理…' : `清理空分类（${emptyCategories.length}）` }}</button><div class="category-manage-list"><div v-for="category in categories" :key="category.id"><span>{{ category.name }} · {{ category.question_count }} 题</span><button type="button" @click="renameCategory(category)">重命名</button><button type="button" :disabled="category.question_count > 0" @click="deleteCategory(category)">删除</button></div></div></form></dialog>
-    <dialog :open="Boolean(importPreview)" class="import-dialog" @click.self="importPreview = null"><template v-if="importPreview"><header class="import-head"><div><p class="eyebrow">MARKDOWN IMPORT</p><h2>预览并核对候选题</h2><p>{{ importPreview.file_name }} · {{ importPreview.candidates.length }} 个候选</p></div><button class="icon-button" @click="importPreview = null">×</button></header><div class="import-controls"><label>拆分策略 <select v-model="importStrategy"><option value="auto">自动识别</option><option value="h3">三级标题</option><option value="h2">二级标题</option><option value="qa">问答标记</option></select></label><button class="text-action" :disabled="importBusy" @click="createImportPreview()">重新生成预览</button><button class="text-action" @click="selectAll(true)">选中建议项</button><button class="text-action" @click="selectAll(false)">全选</button><button class="text-action" @click="selectedIndices = []">全不选</button></div><p v-for="warning in importPreview.warnings" :key="warning" class="import-warning">{{ warning }}</p><div class="candidate-list"><article v-for="candidate in importPreview.candidates" :key="candidate.index" class="candidate-card"><label class="candidate-check"><input v-model="selectedIndices" type="checkbox" :value="candidate.index" /><span class="candidate-index">{{ String(candidate.index + 1).padStart(2, '0') }}</span></label><div><h3>{{ candidate.question_text || '（题干为空，不能导入）' }}</h3><pre>{{ candidate.standard_answer_text || '没有识别到答案' }}</pre><small>来源行 {{ candidate.start_line }}–{{ candidate.end_line }} <span v-for="warning in candidate.warnings" :key="warning"> · {{ warning }}</span></small></div></article></div><footer class="import-footer"><span>已选择 {{ selectedIndices.length }} 题；确认后会在一个事务中创建题目并保存来源。</span><button class="button button-primary" :disabled="importBusy || !selectedIndices.length" @click="confirmImport()">{{ importBusy ? '正在导入…' : '确认导入' }}</button></footer></template><label v-else class="button button-outline file-button">选择 Markdown<input type="file" accept=".md,.markdown" @change="acceptFile(($event.target as HTMLInputElement).files?.[0])" /></label></dialog>
+    <AppDialog v-model:open="categoryDialog" title="分类管理" :locked="categoryCleanBusy"><form @submit.prevent="createCategory"><div class="category-create"><input v-model="newCategory" class="input-control" maxlength="60" placeholder="例如：系统设计" aria-label="新分类名称" /><button class="button button-primary" :disabled="!newCategory.trim() || categoryCleanBusy">创建分类</button></div><button v-if="emptyCategories.length" type="button" class="category-clean-action" :disabled="categoryCleanBusy" @click="cleanEmptyCategories()">{{ categoryCleanBusy ? '正在清理…' : `清理空分类（${emptyCategories.length}）` }}</button><div class="category-manage-list"><div v-for="category in categories" :key="category.id"><span>{{ category.name }} · {{ category.question_count }} 题</span><button type="button" @click="renameCategory(category)">重命名</button><button type="button" :disabled="category.question_count > 0" @click="deleteCategory(category)">删除</button></div></div><p class="quiet-copy">当前分类为单层；层级分类待后端接口支持。</p></form></AppDialog>
+    <AppDialog v-model:open="importOpen" title="预览并核对 Markdown 导入" wide :locked="importBusy"><template v-if="importPreview"><p class="quiet-copy">{{ importPreview.file_name }} · {{ importPreview.candidates.length }} 个候选 · 预览按文档中的候选顺序排列</p><fieldset class="import-options" :disabled="importBusy || importConfirmationStarted"><label>拆分策略 <select v-model="importStrategy"><option value="auto">自动识别</option><option value="h3">三级标题</option><option value="h2">二级标题</option><option value="qa">问答标记</option></select></label><button class="text-action" @click="createImportPreview()">重新生成预览</button><button class="text-action" @click="selectAll(true)">建议项</button><button class="text-action" @click="selectAll(false)">全选</button><button class="text-action" @click="selectedIndices = []">清空</button></fieldset><p v-for="warning in importPreview.warnings" :key="warning" class="import-warning">{{ warning }}</p><p v-if="!questionCapabilities.importCategoryMapping" class="quiet-copy">章节信息可核对；分类回填接口尚未提供，导入后可批量移动分类。</p><p v-if="importConfirmationStarted" class="notice">确认请求已发起，候选选择已锁定。结果未知时使用原选择重试确认，避免重复创建。</p><p v-if="error" class="inline-error" role="alert">{{ error }}</p><div class="import-preview-grid"><section><h3>来源原文</h3><pre class="import-original">{{ importSource?.content }}</pre></section><section><h3>候选与题序</h3><div class="candidate-list"><article v-for="candidate in importPreview.candidates" :key="candidate.index" class="candidate-card"><label class="candidate-check"><input v-model="selectedIndices" :disabled="importBusy || importConfirmationStarted || !candidate.question_text" type="checkbox" :value="candidate.index" :aria-label="`导入候选 ${candidate.index + 1}`" /><span class="candidate-index">{{ String(candidate.index + 1).padStart(2, '0') }}</span></label><div><p v-if="candidate.heading_path?.length" class="quiet-copy">{{ candidate.heading_path.join(' / ') }}</p><h3>{{ candidate.question_text || '题干为空，无法导入' }}</h3><details><summary>核对答案原文</summary><pre>{{ candidate.standard_answer_text || '没有识别到答案' }}</pre></details><small>第 {{ candidate.start_line }}–{{ candidate.end_line }} 行 <span v-for="warning in candidate.warnings" :key="warning"> · {{ warning }}</span></small></div></article></div></section></div></template><template #footer><span class="quiet-copy">已选择 {{ selectedIndices.length }} 题 · 原文与来源一起保存</span><button class="button button-primary" :disabled="importBusy || !selectedIndices.length" @click="confirmImport()">{{ importBusy ? '正在确认…' : importConfirmationStarted ? '使用原选择重试确认' : '确认导入' }}</button></template></AppDialog>
     <div v-if="message || error" class="toast" :class="{ 'toast-error': error }" role="status"><span>{{ error || message }}</span><button @click="error = ''; message = ''">×</button></div>
   </main>
 </template>

@@ -137,7 +137,7 @@
   box-shadow: var(--shadow-sm);
   transform: translateY(-1px);
 }
-:where(.materials-page) .project-card.selected { border-color: #8bb532; background: #fcfef9; box-shadow: 0 0 0 2px rgba(139, 181, 50, 0.14); }
+:where(.materials-page) .project-card.selected { border-color: #7e936d; background: #f5f8f1; box-shadow: none; }
 :where(.materials-page) .project-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 :where(.materials-page) .project-card-head h3 { margin: 6px 0; color: var(--ink); font-size: 16px; font-weight: 700; }
 :where(.materials-page) .project-state {
@@ -267,9 +267,11 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 12px 30px;
-  border-bottom: 1px solid var(--line);
-  background: var(--surface-rail);
+  padding: 12px 16px;
+  margin-bottom: 24px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
 }
 :where(.materials-page) .flow-step {
   display: inline-flex;
@@ -511,3 +513,12 @@
   :where(.materials-page) .material-overview h2 { font-size: 19px; }
   :where(.materials-page) .ai-candidate { align-items: flex-start; flex-direction: column; }
 }
+
+.materials-page .resume-compare { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
+.materials-page .resume-compare.has-pdf { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.materials-page .resume-compare > section { min-width: 0; }
+.materials-page .resume-compare .resume-text-editor { height: 65vh; min-height: 480px; font-family: inherit; font-size: 13px; line-height: 1.9; }
+.materials-page .pdf-workspace { padding-top: 22px; --pdf-preview-height: 74vh; }
+.materials-page .pdf-workspace h3 { font-size: 14px; font-weight: 500; }
+.materials-page .pdf-workspace > .pdf-preview { margin-top: 16px; }
+.materials-page .materials-rail { position: sticky; top: 24px; max-height: calc(100vh - 48px); overflow-y: auto; }

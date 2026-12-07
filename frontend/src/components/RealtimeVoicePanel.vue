@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRealtimeVoice } from '../composables/useRealtimeVoice'
 import { useCloudQuestionPlayback } from '../composables/useCloudQuestionPlayback'
+import AppIcon from './AppIcon.vue'
 
 const props = defineProps<{
   sessionId: string; turnId: string; answer: string; disabled: boolean
@@ -44,6 +45,12 @@ const canUse = computed(() => !props.disabled && !voice.active.value
   && !voice.recoveryBusy.value
   && Boolean(voice.candidate.value.trim()) && merged.value.length <= 8000)
 const clock = computed(() => `${Math.floor(voice.seconds.value / 60)}:${String(voice.seconds.value % 60).padStart(2, '0')}`)
+const voiceStatus = computed(() => {
+  if (playback.active.value) return '面试官正在说话'
+  if (awaitingNext.value) return '正在保存回答并衔接下一问'
+  if (voice.phase.value === 'recording') return thinking.value ? '继续思考，准备好再答完' : '正在听你回答'
+  return ({ idle: '准备好后，开始对话', permission: '等待麦克风授权', connecting: '正在连接语音服务', finishing: '正在收尾识别', review: '核对识别文字', interrupted: '语音已中断，文字仍可核对' } as Record<string, string>)[voice.phase.value] ?? '语音准备中'
+})
 
 function useDraft() {
   stopConversation()
@@ -214,6 +221,11 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="realtime-voice" aria-label="语音面试">
+    <div class="voice-status-display" :class="{ moving: playback.active.value || (voice.phase.value === 'recording' && voice.speaking.value) }" role="status" aria-live="polite">
+      <span class="voice-orb" aria-hidden="true"><AppIcon name="mic" /></span>
+      <span class="voice-indicator" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      <h3>{{ voiceStatus }}</h3><p>{{ playback.active.value ? '麦克风同时开启，可以直接开口打断。' : thinking ? '自动答完已暂停，点击恢复或手动答完。' : conversationNotice || '停顿后自动收尾；需要更多时间时，选择继续思考。' }}</p>
+    </div>
     <div class="voice-controls">
       <button v-if="voice.phase.value === 'idle'" class="button button-outline button-small"
         type="button" :disabled="disabled || !voice.supported || voice.recoveryBusy.value || awaitingNext" @click="begin">{{ ttsConfigured ? '开始语音面试' : '开始实时识别' }}</button>
@@ -227,9 +239,10 @@ onBeforeUnmount(() => {
       <button v-if="voice.draftActive.value" class="text-action" type="button" :disabled="voice.recoveryBusy.value" @click="discard">取消并丢弃</button>
     </div>
     <p v-if="conversationNotice || playback.active.value || playback.error.value" class="realtime-notice" role="status">{{ playback.error.value || (playback.active.value ? '面试官正在说话，麦克风同时开启；可直接说话打断。' : conversationNotice) }}</p>
-    <p class="realtime-notice" role="status">{{ voice.notice.value || (!voice.supported
+    <p v-if="voice.notice.value || !voice.supported" class="realtime-notice" role="status">{{ voice.notice.value || (!voice.supported
       ? '实时字幕需要安全地址和支持 AudioWorklet 的浏览器，可继续用分段录音或打字。'
       : '音频发送到已配置的百炼服务；成功保存的定稿保留 30 分钟。刷新可恢复定稿，人工修改、录音和未定稿字幕无法恢复。') }}</p>
+    <details class="voice-technical-details"><summary>识别说明与定稿恢复</summary><p class="quiet-copy">音频发送到已配置的百炼服务。成功保存的定稿保留 30 分钟；本地录音、未定稿字幕和人工修改无法通过刷新恢复。</p>
     <details class="realtime-recovery"><summary>恢复已保存的语音定稿</summary>
       <div class="voice-controls">
         <button class="text-action" type="button" :disabled="voice.active.value || voice.recoveryBusy.value"
@@ -250,6 +263,7 @@ onBeforeUnmount(() => {
           </div>
         </li>
       </ul>
+    </details>
     </details>
     <pre v-if="voice.active.value && voice.liveText.value" class="realtime-transcript" aria-label="实时字幕预览">{{ voice.liveText.value }}</pre>
     <template v-if="voice.phase.value === 'review' || voice.phase.value === 'interrupted'">

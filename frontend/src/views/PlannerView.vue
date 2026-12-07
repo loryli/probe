@@ -40,6 +40,9 @@ interface PlanSummary { id: string; status: string; resume_id: string | null; so
 
 const options = ref<PlanOptions | null>(null)
 const route = useRoute()
+const showHistory = ref(route.path === '/planner')
+const experience = ref<'voice' | 'text'>(route.query.experience === 'text' ? 'text' : 'voice')
+const stepLabels = ['练习方式', '材料范围', '时间与追问']
 const plans = ref<PlanSummary[]>([])
 const plan = ref<Plan | null>(null)
 const selectedResume = ref('')
@@ -430,9 +433,10 @@ onMounted(() => { void initialize() })
 
 <template>
   <main class="work-page planner-page">
-    <div class="page-heading"><div><p class="eyebrow">DIRECTION BEFORE QUESTIONS</p><h1>面试计划</h1></div><button class="button button-primary" :disabled="loading || generating || !!deletingPlanId" @click="startNew()">＋ 新建计划</button></div>
-    <p v-if="deletingPlanId" class="inline-note" role="status">正在处理计划记录，请稍候…</p><div class="planner-layout">
-      <aside class="plan-history"><div class="history-title"><p class="eyebrow">SAVED PLANS</p><span>{{ planTotal }}</span></div><div v-for="item in plans" :key="item.id" class="plan-history-row"><button class="plan-history-item" :class="{ active: plan?.id === item.id }" :disabled="loading || generating || !!deletingPlanId" @click="readPlan(item.id)"><span class="plan-state-dot" :class="`state-${item.status}`"></span><span><strong>{{ item.direction || '未命名方向' }}</strong><small>{{ item.duration_minutes }} 分钟 · {{ new Date(item.created_at).toLocaleDateString('zh-CN') }}</small></span><i>{{ item.status === 'confirmed' ? '已确认' : item.status === 'ready' ? '待确认' : item.status === 'failed' ? '失败' : '生成中' }}</i></button><button class="plan-list-delete" :disabled="loading || generating || !!deletingPlanId || item.status === 'running'" :aria-label="`删除计划 ${item.direction || '未命名方向'}`" :title="item.status === 'running' ? '生成中暂不能删除，请先读取结果' : '移除计划，保留已有面试记录'" @click="deletePlan(item.id)">{{ deletingPlanId === item.id ? '删除中…' : '删除' }}</button></div><p v-if="!plans.length" class="quiet-copy">生成后的计划会保留在这里。</p><div class="plan-list-pagination"><button :disabled="loading || generating || !!deletingPlanId || planOffset === 0" @click="changeHistoryPage(Math.max(0, planOffset - 20))">上页</button><span>{{ Math.floor(planOffset / 20) + 1 }} / {{ Math.max(1, Math.ceil(planTotal / 20)) }}</span><button :disabled="loading || generating || !!deletingPlanId || planOffset + 20 >= planTotal" @click="changeHistoryPage(planOffset + 20)">下页</button></div></aside>
+    <div class="page-heading"><div><p class="eyebrow">PREPARE YOUR INTERVIEW</p><h1>{{ showHistory ? '计划与准备' : '准备一场面试' }}</h1><p class="heading-intro">选择资料与时间，检查目标，再进入专注面试。</p></div><div class="heading-actions"><button class="button button-outline" :aria-expanded="showHistory" @click="showHistory = !showHistory">{{ showHistory ? '收起已有计划' : `已有计划 · ${planTotal}` }}</button><button class="button button-primary" :disabled="loading || generating || !!deletingPlanId" @click="startNew()">＋ 新建计划</button></div></div>
+    <div class="preparation-mode"><span>面试交互</span><button :class="{ active: experience === 'voice' }" :aria-pressed="experience === 'voice'" @click="experience = 'voice'">语音面试</button><button :class="{ active: experience === 'text' }" :aria-pressed="experience === 'text'" @click="experience = 'text'">文字面试</button><small>共享同一份计划与资料版本</small></div>
+    <p v-if="deletingPlanId" class="inline-note" role="status">正在处理计划记录，请稍候…</p><div class="planner-layout" :class="{ 'history-collapsed': !showHistory }">
+      <aside v-if="showHistory" class="plan-history"><div class="history-title"><p class="eyebrow">SAVED PLANS</p><span>{{ planTotal }}</span></div><div v-for="item in plans" :key="item.id" class="plan-history-row"><button class="plan-history-item" :class="{ active: plan?.id === item.id }" :disabled="loading || generating || !!deletingPlanId" @click="readPlan(item.id)"><span class="plan-state-dot" :class="`state-${item.status}`"></span><span><strong>{{ item.direction || '未命名方向' }}</strong><small>{{ item.duration_minutes }} 分钟 · {{ new Date(item.created_at).toLocaleDateString('zh-CN') }}</small></span><i>{{ item.status === 'confirmed' ? '已确认' : item.status === 'ready' ? '待确认' : item.status === 'failed' ? '失败' : '生成中' }}</i></button><button class="plan-list-delete" :disabled="loading || generating || !!deletingPlanId || item.status === 'running'" :aria-label="`删除计划 ${item.direction || '未命名方向'}`" :title="item.status === 'running' ? '生成中暂不能删除，请先读取结果' : '移除计划，保留已有面试记录'" @click="deletePlan(item.id)">{{ deletingPlanId === item.id ? '删除中…' : '删除' }}</button></div><p v-if="!plans.length" class="quiet-copy">生成后的计划会保留在这里。</p><div class="plan-list-pagination"><button :disabled="loading || generating || !!deletingPlanId || planOffset === 0" @click="changeHistoryPage(Math.max(0, planOffset - 20))">上页</button><span>{{ Math.floor(planOffset / 20) + 1 }} / {{ Math.max(1, Math.ceil(planTotal / 20)) }}</span><button :disabled="loading || generating || !!deletingPlanId || planOffset + 20 >= planTotal" @click="changeHistoryPage(planOffset + 20)">下页</button></div></aside>
       <section class="planner-main" :inert="deletingPlanId ? true : undefined">
         <div v-if="plan" class="plan-record-actions"><span>计划记录 · {{ plan.status === 'running' ? '生成中暂不可删除' : '移除后保留已有面试记录' }}</span><button class="text-action danger-action" :disabled="loading || generating || !!deletingPlanId || plan.status === 'running'" @click="deletePlan()">删除此计划</button></div>
         <template v-if="plan?.result">
@@ -469,8 +473,7 @@ onMounted(() => { void initialize() })
             <span>确认后目标、预算和资料版本将固定。</span>
             <button v-if="plan.status === 'ready'" class="button button-primary" :disabled="loading" @click="confirmPlan()">确认计划</button>
             <template v-else-if="plan.status === 'confirmed'">
-              <RouterLink class="button button-outline" :to="{ path: '/interviews', query: { plan: plan.id } }">文字面试 ↗</RouterLink>
-              <RouterLink class="button button-primary" :to="{ path: '/voice-interviews', query: { plan: plan.id } }">语音面试 ↗</RouterLink>
+              <RouterLink class="button button-primary" :to="{ path: experience === 'voice' ? '/voice-interviews' : '/interviews', query: { plan: plan.id } }">进入{{ experience === 'voice' ? '语音' : '文字' }}面试 →</RouterLink>
             </template>
             <span v-else>当前状态不可确认</span>
           </footer>
@@ -482,7 +485,7 @@ onMounted(() => { void initialize() })
           <div v-if="pendingPlanRequest && !generating" class="pending-plan-note" role="status"><p>上一次请求结果尚未确认，先读取原计划可避免重复生成。</p><button class="text-action" :disabled="loading" @click="readPlan(pendingPlanRequest.id)">读取原计划结果 →</button></div>
           <div v-if="practiceMode === 'resume' && options && !options.resumes.length" class="pending-plan-note"><p>简历面试需要一份已保存的简历和核对过的项目。上传新简历，或在下方切换为题库练习。</p><RouterLink to="/materials">上传简历 →</RouterLink></div>
           <fieldset class="plan-config" :disabled="generating || loading">
-          <div class="planner-form-head"><div><p class="eyebrow">BUILD A SESSION PLAN</p><h2>新建训练计划</h2></div><div class="planner-steps"><button v-for="n in 3" :key="n" :class="{ active: step === n, done: step > n }" :disabled="n > step" @click="step = n">0{{ n }}</button></div></div>
+          <div class="planner-form-head"><div><p class="eyebrow">BUILD A SESSION PLAN</p><h2>新建训练计划</h2></div><div class="planner-steps"><button v-for="n in 3" :key="n" :class="{ active: step === n, done: step > n }" :disabled="n > step" :aria-label="stepLabels[n - 1]" @click="step = n">0{{ n }}</button></div></div><p class="prepare-step-caption">{{ stepLabels[step - 1] }} <span>完成配置后预览并确认计划</span></p>
           <div v-if="step === 1" class="plan-step">
             <div class="step-intro"><span>01</span><div><h3>选择练习方式</h3></div></div>
             <div class="practice-mode-choice" role="group" aria-label="练习方式">

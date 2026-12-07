@@ -13,9 +13,11 @@ export default defineConfig(({ command }) => ({
     port: 5173,
     strictPort: true,
     proxy: {
-      '/interviews': { target: 'http://127.0.0.1:8000', ws: true },
+      '/interviews': { target: 'http://127.0.0.1:8000', ws: true,
+        bypass: (req) => req.headers.accept?.includes('text/html') ? '/index.html' : undefined },
       '/interview-plans': 'http://127.0.0.1:8000',
-      '/materials': 'http://127.0.0.1:8000',
+      '/materials': { target: 'http://127.0.0.1:8000',
+        bypass: (req) => req.headers.accept?.includes('text/html') && req.url?.split('?')[0] === '/materials' ? '/index.html' : undefined },
       '/question-bank': 'http://127.0.0.1:8000',
       '/health': 'http://127.0.0.1:8000',
       '/ai': 'http://127.0.0.1:8000',
