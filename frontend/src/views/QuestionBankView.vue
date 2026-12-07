@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import MarkdownText from '../components/MarkdownText.vue'
 import AppDialog from '../components/AppDialog.vue'
-import { questionApi, questionCapabilities, type Question, type Category } from '../api/questions'
+import { questionApi, questionCapabilities, type Question, type Category, type QuestionOrder } from '../api/questions'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { apiRequest, patchJson, postJson, withIdempotencyKey } from '../api/common'
 
@@ -27,6 +27,7 @@ const busy = ref(false)
 const search = ref(String(route.query.search ?? ''))
 const activeFilter = ref(String(route.query.active ?? ''))
 const categoryFilter = ref(String(route.query.category ?? ''))
+const questionOrder = ref<QuestionOrder>(route.query.order === 'updated' ? 'updated' : 'source')
 const offset = ref(0)
 const total = ref(0)
 const pageSize = 30
@@ -63,7 +64,7 @@ const sourceRead = ref<SourceRead | null>(null)
 const categoryName = (id: string | null) => categories.value.find((item) => item.id === id)?.name ?? '未分类'
 const dirtyNow = computed(() => isNew.value || (editing.value && dirty.value))
 const questionCount = computed(() => categories.value.reduce((sum, item) => sum + item.question_count, uncategorizedCount.value))
-const reviewLink = computed(() => ({ path: '/review', query: { category: categoryFilter.value || undefined, search: search.value || undefined, active: activeFilter.value || undefined } }))
+const reviewLink = computed(() => ({ path: '/review', query: { category: categoryFilter.value || undefined, search: search.value || undefined, active: activeFilter.value || undefined, order: questionOrder.value } }))
 const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
 function markDirty() { dirty.value = true }
@@ -98,7 +99,7 @@ async function loadQuestions() {
   const token = ++listGeneration
   loading.value = true; error.value = ''
   try {
-    const result = await questionApi.list({ category: categoryFilter.value, search: search.value, active: activeFilter.value }, offset.value, pageSize)
+    const result = await questionApi.list({ category: categoryFilter.value, search: search.value, active: activeFilter.value, order: questionOrder.value }, offset.value, pageSize)
     if (token !== listGeneration) return
     questions.value = result.items; total.value = result.total
     if (!dirtyNow.value) {
@@ -113,7 +114,7 @@ async function reload() {
   try { await Promise.all([loadCategories(), loadQuestions()]) }
   catch (cause) { error.value = cause instanceof Error ? cause.message : '读取题库失败。' }
 }
-watch([search, activeFilter, categoryFilter], () => { listGeneration++; offset.value = 0; checkedIds.value = []; queryVersion.value++ })
+watch([search, activeFilter, categoryFilter, questionOrder], () => { listGeneration++; offset.value = 0; checkedIds.value = []; queryVersion.value++ })
 watch(queryVersion, () => { window.clearTimeout(searchTimer); searchTimer = window.setTimeout(() => void loadQuestions(), 180) })
 onBeforeUnmount(() => { listGeneration++; window.clearTimeout(searchTimer) })
 
@@ -308,7 +309,7 @@ onMounted(async () => {
           <label class="bulk-category">移动到<select v-model="moveCategory"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select></label>
           <button :disabled="!selectedQuestions.length" @click="bulkMove()">移动所选</button><button class="danger-action" :disabled="!selectedQuestions.length" @click="bulkDelete()">{{ bulkBusy ? '处理中…' : '删除所选' }}</button><button :disabled="!selectedQuestions.length" @click="checkedIds = []">清空选择</button><small>仅操作当前页；翻页或更换筛选会清空选择。</small>
         </fieldset>
-        <div class="list-caption"><span>当前范围 · {{ total }} 题</span><select aria-label="题目顺序" disabled><option>最近创建</option></select></div>
+        <div class="list-caption"><span>当前范围 · {{ total }} 题</span><select v-model="questionOrder" aria-label="题目顺序"><option value="source">文档原顺序</option><option value="updated">最近更新</option></select></div>
         <div class="question-list" :aria-busy="loading"><p v-if="loading" class="quiet-copy list-loading" role="status"><span class="spinner"></span> 正在读取题目</p>
           <div v-for="(question, index) in questions" :key="question.id" class="question-row-wrap"><input v-if="bulkMode" v-model="checkedIds" :disabled="bulkBusy || busy" type="checkbox" :value="question.id" :aria-label="`选择题目 ${question.question_text}`"/><button class="question-row" :class="{ selected: selected?.id === question.id }" @click="setQuestion(question)"><span class="question-number">{{ String(offset + index + 1).padStart(2, '0') }}</span><span class="question-row-copy"><strong><MarkdownText inline :text="question.question_text" /></strong><small>{{ categoryName(question.category_id) }} <i>·</i> v{{ question.content_version }}</small></span><i class="active-mark" :class="{ off: !question.is_active }"></i></button></div>
           <div v-if="!loading && !questions.length && !error" class="list-empty"><span>◌</span><strong>{{ search ? '没有找到匹配题目' : categoryFilter ? '这个分类还没有题目' : '从一道题开始' }}</strong><small>{{ search ? '试试缩短关键词或清除筛选。' : '导入 Markdown 或手动新建题目。' }}</small></div>

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppDialog from '../components/AppDialog.vue'
 import MarkdownText from '../components/MarkdownText.vue'
-import { questionApi, type Question } from '../api/questions'
+import { questionApi, type Question, type QuestionScope } from '../api/questions'
 
 const route = useRoute()
 const items = ref<Question[]>([])
@@ -16,7 +16,7 @@ const category = ref('')
 const total = ref(0)
 const complete = ref(false)
 const question = computed(() => items.value[index.value])
-const scope = computed(() => ({ category: String(route.query.category ?? ''), search: String(route.query.search ?? ''), active: String(route.query.active ?? '') }))
+const scope = computed<QuestionScope>(() => ({ category: String(route.query.category ?? ''), search: String(route.query.search ?? ''), active: String(route.query.active ?? ''), order: route.query.order === 'updated' ? 'updated' : 'source' }))
 const back = computed(() => ({ path: '/questions', query: { ...route.query, question: question.value?.id } }))
 let generation = 0
 async function load() {
@@ -71,7 +71,7 @@ onBeforeUnmount(() => { generation++; window.removeEventListener('keydown', keyd
       <template v-else-if="question"><div class="review-meta"><span class="eyebrow">QUESTION {{ String(index + 1).padStart(2, '0') }} / {{ total }}</span><span class="quiet-copy">自行口头回答后，再展开答案</span></div><h1 class="review-title"><MarkdownText inline :text="question.question_text" /></h1>
         <div v-if="!revealed" class="answer-cover"><p>先尝试用自己的语言回答。</p><button class="button button-primary" @click="revealed = true">展开我的答案 <kbd>Space</kbd></button><small>不录音，不评分，也不保存复习进度。</small></div>
         <section v-else class="review-answer"><header class="section-heading"><h2>我的答案</h2><button class="text-action" @click="revealed = false">收起答案</button></header><MarkdownText v-if="question.standard_answer_text" :text="question.standard_answer_text" /><div v-else class="notice"><p>这道题尚未填写答案。</p><RouterLink class="text-action" :to="back">返回题库补充 →</RouterLink></div><details v-if="question.user_notes" class="review-notes"><summary>复习笔记</summary><MarkdownText :text="question.user_notes" /></details></section>
-        <footer class="review-navigation"><button class="button button-outline" :disabled="index === 0 || busy" @click="go(index - 1)">← 上一题</button><span>{{ index + 1 }} / {{ total }}<small>左右键切换题目</small></span><button class="button button-primary" :disabled="busy" @click="go(index + 1)">{{ busy ? '读取中…' : index + 1 === total ? '完成本组' : '下一题 →' }}</button></footer><p class="quiet-copy review-order-note">当前沿用题库列表顺序；按文档原始顺序复习待后端提供排序接口。</p>
+        <footer class="review-navigation"><button class="button button-outline" :disabled="index === 0 || busy" @click="go(index - 1)">← 上一题</button><span>{{ index + 1 }} / {{ total }}<small>左右键切换题目</small></span><button class="button button-primary" :disabled="busy" @click="go(index + 1)">{{ busy ? '读取中…' : index + 1 === total ? '完成本组' : '下一题 →' }}</button></footer><p class="quiet-copy review-order-note">{{ scope.order === 'updated' ? '按最近更新时间复习；可返回题库切换为文档原顺序。' : '按文档原顺序复习；新导入批次在前，每批保留原文题序，手工题按创建时间排列。' }}</p>
       </template>
       <div v-else-if="!busy && !error" class="empty-state"><h2>当前范围没有题目。</h2><RouterLink class="button button-outline" :to="back">返回选择范围</RouterLink></div>
     </div>

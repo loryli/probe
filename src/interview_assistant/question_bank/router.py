@@ -17,6 +17,7 @@ from interview_assistant.question_bank.schemas import (
     QuestionCreate,
     QuestionHistory,
     QuestionList,
+    QuestionOrder,
     QuestionPatch,
     QuestionRead,
     QuestionVersionRead,
@@ -83,7 +84,7 @@ async def create_question(
     return question
 
 
-@router.get("", response_model=QuestionList, summary="分页查询题目")
+@router.get("", response_model=QuestionList, summary="分页查询题目，默认保留导入批次内原文顺序")
 async def list_questions(
     session: SessionDependency,
     is_active: bool | None = None,
@@ -92,11 +93,13 @@ async def list_questions(
     search: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
     limit: Limit = 50,
     offset: Offset = 0,
+    order: QuestionOrder = "source",
 ) -> QuestionList:
     return await QuestionService(session).list_questions(
         is_active=is_active, search=search, limit=limit, offset=offset,
         category_id=str(category_id) if category_id is not None else None,
         uncategorized=uncategorized,
+        order=order,
     )
 
 

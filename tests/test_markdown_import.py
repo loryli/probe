@@ -1,7 +1,8 @@
 import asyncio
 import hashlib
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -116,6 +117,77 @@ def test_confirmation_is_atomic_selective_and_replay_safe_with_immutable_source(
         assert preview(client)["status"] == "confirmed"
     with bank.client() as client:
         assert client.get(f"/question-bank/questions/{question_id}/source").json() == source
+
+
+def test_import_order_survives_pagination_edits_and_filters(bank):
+    document = "# 数据库\n" + "".join(
+        f"### 问题 {number}？\n答案 {number}。\n" for number in range(7)
+    )
+    # UUID 排序刻意与原文相反，确保用例能识别旧查询的乱序。
+    expected_ids = [str(UUID(int=number)) for number in range(7, 0, -1)]
+    created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    with bank.client() as client:
+        draft = preview(client, content=document)
+        with patch("interview_assistant.question_bank.imports.uuid4",
+                   side_effect=[UUID(value) for value in expected_ids]), patch(
+            "interview_assistant.question_bank.imports.utc_now", return_value=created_at,
+        ):
+            response = client.post(
+                f"{ROOT}/{draft['id']}/confirm", json={"selected_indices": list(range(6, -1, -1))},
+            )
+        assert response.status_code == 200, response.text
+        assert response.json()["question_ids"] == expected_ids
+        listed = []
+        for offset in range(0, 7, 2):
+            page = client.get("/question-bank/questions", params={"limit": 2, "offset": offset})
+            assert page.status_code == 200
+            assert page.json()["total"] == 7
+            listed.extend(item["id"] for item in page.json()["items"])
+        assert listed == expected_ids
+
+        with patch("interview_assistant.question_bank.service.utc_now",
+                   return_value=created_at + timedelta(days=1)):
+            changed = client.patch(f"/question-bank/questions/{expected_ids[-1]}", json={
+                "expected_revision": 1, "user_notes": "补充笔记，不改变来源题序",
+            })
+        assert changed.status_code == 200
+        original = client.get("/question-bank/questions", params={"order": "source"}).json()
+        assert [item["id"] for item in original["items"]] == expected_ids
+        recent = client.get("/question-bank/questions", params={"order": "updated"}).json()
+        assert recent["items"][0]["id"] == expected_ids[-1]
+
+        disabled = client.patch(f"/question-bank/questions/{expected_ids[2]}", json={
+            "expected_revision": 1, "is_active": False,
+        })
+        assert disabled.status_code == 200
+        page = client.get("/question-bank/questions", params={
+            "is_active": True, "search": "问题", "uncategorized": True,
+        }).json()
+        assert [item["id"] for item in page["items"]] == [
+            value for value in expected_ids if value != expected_ids[2]
+        ]
+        assert client.get("/question-bank/questions", params={"order": "invalid"}).status_code == 422
+
+
+def test_import_batches_keep_their_order_with_manual_questions(bank):
+    created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    with bank.client() as client:
+        batches = []
+        for number in range(2):
+            draft = preview(client, content=f"Q: 第一题 {number}？\nA: 答案。\nQ: 第二题 {number}？\nA: 答案。\n")
+            with patch("interview_assistant.question_bank.imports.utc_now",
+                       return_value=created_at + timedelta(days=number)):
+                response = client.post(
+                    f"{ROOT}/{draft['id']}/confirm", json={"selected_indices": [0, 1]},
+                )
+            assert response.status_code == 200, response.text
+            batches.append(response.json()["question_ids"])
+        with patch("interview_assistant.question_bank.service.utc_now",
+                   return_value=created_at + timedelta(days=2)):
+            manual = client.post("/question-bank/questions", json={"question_text": "手工题"})
+        assert manual.status_code == 201
+        page = client.get("/question-bank/questions").json()
+        assert [item["id"] for item in page["items"]] == [manual.json()["id"], *batches[1], *batches[0]]
 
 
 def test_confirm_failure_rolls_back_batch_questions_versions_and_sources(bank, capsys):

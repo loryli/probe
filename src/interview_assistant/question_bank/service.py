@@ -9,7 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
 from interview_assistant.database import utc_now
-from interview_assistant.question_bank.models import Question, QuestionCategory, QuestionVersion
+from interview_assistant.question_bank.models import (
+    Question, QuestionCategory, QuestionImportSource, QuestionVersion,
+)
 from interview_assistant.question_bank.schemas import (
     CategoryAssignment,
     CategoryBatchDelete,
@@ -21,6 +23,7 @@ from interview_assistant.question_bank.schemas import (
     QuestionCreate,
     QuestionHistory,
     QuestionList,
+    QuestionOrder,
     QuestionPatch,
     QuestionRead,
     QuestionVersionRead,
@@ -127,6 +130,7 @@ class QuestionService:
     async def list_questions(
         self, *, is_active: bool | None, search: str | None, limit: int, offset: int,
         category_id: str | None = None, uncategorized: bool = False,
+        order: QuestionOrder = "source",
     ) -> QuestionList:
         conditions: list[ColumnElement[bool]] = [Question.deleted_at.is_(None)]
         if category_id is not None and uncategorized:
@@ -142,13 +146,18 @@ class QuestionService:
         total = await self.session.scalar(
             select(func.count()).select_from(Question).where(*conditions)
         )
-        questions = await self.session.scalars(
-            select(Question)
-            .where(*conditions)
-            .order_by(Question.created_at.desc(), Question.id)
-            .limit(limit)
-            .offset(offset)
+        query = select(Question).outerjoin(
+            QuestionImportSource, QuestionImportSource.question_id == Question.id,
+        ).where(*conditions)
+        if order == "updated":
+            query = query.order_by(Question.updated_at.desc())
+        # 同批题目创建时间相同；来源序号必须在 UUID 之前，并在分页之前排序。
+        # 新批次在前，批次内保留原文顺序；手工题仍按创建时间倒序。
+        query = query.order_by(
+            Question.created_at.desc(), QuestionImportSource.import_id,
+            QuestionImportSource.candidate_index, Question.id,
         )
+        questions = await self.session.scalars(query.limit(limit).offset(offset))
         return QuestionList(
             items=[QuestionRead.model_validate(item) for item in questions],
             total=total or 0,
