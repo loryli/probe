@@ -30,6 +30,21 @@ export function useCloudQuestionPlayback(
   let connectionId = ''
   let current: Target | null = null
   let receivedFinished = false
+  let prepared: { key: string; result: Promise<{ info: Info } | { cause: unknown }> } | null = null
+
+  function readInfo(target: Target) {
+    return apiRequest<Info>(
+      `/interviews/${target.sessionId}/voice-playback?turn_id=${encodeURIComponent(target.turnId)}`, undefined, 10_000,
+    )
+  }
+
+  // 仅查询正式问题与缓存；不会启动合成。与 ASR 建连并行，结果只保留一题。
+  function prefetch(target: Target) {
+    if (!supported || !authorized()) return
+    const key = `${target.sessionId}:${target.turnId}`
+    if (prepared?.key === key) return
+    prepared = { key, result: readInfo(target).then((info) => ({ info }), (cause: unknown) => ({ cause })) }
+  }
 
   function closeAudio() {
     if (context) {
@@ -100,9 +115,11 @@ export function useCloudQuestionPlayback(
       await audioContext.resume()
       if (token !== generation) return
       if (audioContext.state !== 'running') throw new Error('浏览器未允许音频播放。')
-      const info = await apiRequest<Info>(
-        `/interviews/${target.sessionId}/voice-playback?turn_id=${encodeURIComponent(target.turnId)}`, undefined, 10_000,
-      )
+      const pending = prepared?.key === `${target.sessionId}:${target.turnId}` ? prepared : null
+      prepared = null
+      const result = pending ? await pending.result : { info: await readInfo(target) }
+      if ('cause' in result) throw result.cause
+      const info = result.info
       if (token !== generation || blocked() || getTarget()?.turnId !== target.turnId) return
       window.clearTimeout(timer)
       if (!info.cached && !authorized() && !window.confirm('本题没有可用的语音缓存。现在调用云端服务生成并播放本题，可能产生费用。继续吗？')) {
@@ -210,11 +227,12 @@ export function useCloudQuestionPlayback(
     window.addEventListener('offline', offline)
   })
   onBeforeUnmount(() => {
+    prepared = null
     stop()
     closeAudio()
     document.removeEventListener('visibilitychange', hide)
     window.removeEventListener('pagehide', stop)
     window.removeEventListener('offline', offline)
   })
-  return { supported, active, state, error, notice, toggle, stop, prepare }
+  return { supported, active, state, error, notice, toggle, stop, prepare, prefetch }
 }

@@ -1,21 +1,25 @@
+.planner-page .planner-layout { grid-template-columns: minmax(260px, 300px) minmax(0, 1fr); }
 :where(.planner-page) .plan-history { min-width: 0; }
 :where(.planner-page) .history-title { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; color: var(--muted); }
+:where(.planner-page) .history-title h2 { margin: 0; color: var(--ink); font-size: 16px; }
 :where(.planner-page) .history-title span { font: 600 11px var(--mono); }
+:where(.planner-page) .plan-history-hint { margin: 0 0 16px; color: var(--muted); font-size: 12px; line-height: 1.7; }
 :where(.planner-page) .plan-history-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 0;
+  padding: 10px 8px;
   border-bottom: 1px solid var(--line);
 }
+:where(.planner-page) .plan-history-row.active { background: var(--accent-soft); border-radius: 8px; }
+:where(.planner-page) .plan-history-row-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-left: 18px; }
+:where(.planner-page) .plan-history-status { color: var(--accent-text); font-size: 11px; }
+:where(.planner-page) .plan-history-empty { padding: 20px 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+:where(.planner-page) .plan-history-empty strong { color: var(--ink); font-size: 13px; }
 :where(.planner-page) .plan-history-item {
   width: 100%;
   display: grid;
-  grid-template-columns: 8px minmax(0, 1fr) auto;
+  grid-template-columns: 8px minmax(0, 1fr);
   align-items: start;
   gap: 10px;
-  padding: 10px 8px;
+  padding: 4px 0 8px;
   border: 0;
   border-radius: 8px;
   background: transparent;
@@ -23,15 +27,16 @@
   cursor: pointer;
   transition: background 0.15s ease;
 }
-:where(.planner-page) .plan-history-item:hover, :where(.planner-page) .plan-history-item.active { background: #eaefe4; }
+:where(.planner-page) .plan-history-item:hover:not(:disabled) strong { color: var(--accent-text); }
+:where(.planner-page) .plan-history-item:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 3px; }
+:where(.planner-page) .plan-history-item:disabled { opacity: 0.6; cursor: wait; }
 :where(.planner-page) .plan-state-dot { width: 7px; height: 7px; margin-top: 6px; border-radius: 50%; background: #c3c9c1; }
 :where(.planner-page) .plan-state-dot.state-ready { background: #d2a653; }
 :where(.planner-page) .plan-state-dot.state-confirmed { background: #8bb532; }
 :where(.planner-page) .plan-state-dot.state-failed { background: #c57e68; }
 :where(.planner-page) .plan-history-item > span:nth-child(2) { min-width: 0; display: grid; gap: 3px; }
-:where(.planner-page) .plan-history-item strong { overflow: hidden; color: var(--ink); font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-:where(.planner-page) .plan-history-item small { color: var(--muted-light); font-size: 11px; }
-:where(.planner-page) .plan-history-item i { color: var(--muted); font-size: 11px; font-style: normal; font-weight: 600; }
+:where(.planner-page) .plan-history-item strong { color: var(--ink); font-size: 14px; font-weight: 600; line-height: 1.6; overflow-wrap: anywhere; }
+:where(.planner-page) .plan-history-item small { color: var(--muted-light); font-size: 11px; line-height: 1.7; }
 :where(.planner-page) .plan-list-delete {
   padding: 5px 8px;
   border: 1px solid transparent;

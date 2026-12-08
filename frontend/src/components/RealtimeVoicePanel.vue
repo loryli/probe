@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRealtimeVoice } from '../composables/useRealtimeVoice'
 import { useCloudQuestionPlayback } from '../composables/useCloudQuestionPlayback'
 import AppIcon from './AppIcon.vue'
+import { preparePcmCapture } from '../audio/pcmCapture'
 
 const props = defineProps<{
   sessionId: string; turnId: string; answer: string; disabled: boolean
@@ -21,6 +22,7 @@ const duplexId = crypto.randomUUID()
 const turnId = ref(props.turnId)
 const continuous = ref(false)
 const thinking = ref(false)
+const silenceDelay = ref(2500)
 const awaitingNext = ref(false)
 const conversationNotice = ref('')
 let lastStartedTurn = ''
@@ -51,6 +53,9 @@ const voiceStatus = computed(() => {
   if (voice.phase.value === 'recording') return thinking.value ? '继续思考，准备好再答完' : '正在听你回答'
   return ({ idle: '准备好后，开始对话', permission: '等待麦克风授权', connecting: '正在连接语音服务', finishing: '正在收尾识别', review: '核对识别文字', interrupted: '语音已中断，文字仍可核对' } as Record<string, string>)[voice.phase.value] ?? '语音准备中'
 })
+const answerHint = computed(() => thinking.value ? '自动答完已暂停，点击恢复或手动答完。'
+  : silenceDelay.value === 0 ? '当前只手动答完；回答结束后点击「我答完了」。'
+    : `识别服务报告停顿后等待 ${silenceDelay.value / 1000} 秒再收尾；需要更多时间时，选择继续思考。`)
 
 function useDraft() {
   stopConversation()
@@ -68,6 +73,19 @@ async function supplement() {
     if (!useDraft()) return
   } else voice.reset()
   await voice.start()
+}
+async function resumeConversation() {
+  if (props.disabled || voice.active.value || voice.recoveryBusy.value || awaitingNext.value) return
+  if (voice.candidate.value.trim()) {
+    if (!useDraft()) return
+    // 等父组件接收已有文字，后续识别再追加，避免恢复对话时覆盖前半段回答。
+    await nextTick()
+  } else {
+    if (voice.unfinished.value.trim()
+      && !window.confirm('这次只有未定稿字幕，继续会清除本页预览。需要保留时请先停止语音并手工核对补充。确认继续？')) return
+    voice.reset()
+  }
+  await begin()
 }
 function editText() {
   stopConversation()
@@ -107,7 +125,7 @@ defineExpose({ stop: stopVoice })
 async function begin() {
   if (!props.ttsConfigured || !props.submitAnswer) { await voice.start(); return }
   if (props.disabled || voice.draftActive.value || awaitingNext.value) return
-  if (!window.confirm('开始本场语音面试：同时收音与读题，说话会打断播报；停顿后自动提交回答。点击「继续思考」可暂停自动答完。识别、读题与面试模型可能计费，异常后不会自动重试。建议先使用耳机。')) return
+  if (!window.confirm(`开始本场语音面试：同时收音与读题，说话会打断播报；${silenceDelay.value === 0 ? '由你点击「我答完了」提交回答' : '停顿后自动提交回答，点击「继续思考」可暂停自动答完'}。识别、读题与面试模型可能计费，异常后不会自动重试。建议先使用耳机。`)) return
   continuous.value = true
   thinking.value = false
   lastStartedTurn = ''
@@ -116,7 +134,7 @@ async function begin() {
   // 在这次明确点击内解锁两个音频上下文，后续轮次复用，避免等待下一题时丢失播放权限。
   try {
     const preparedCapture = captureAudio()
-    void Promise.all([preparedCapture.resume(), playback.prepare()]).catch(() => {
+    void Promise.all([preparedCapture.resume(), preparePcmCapture(preparedCapture), playback.prepare()]).catch(() => {
       if (continuous.value && captureContext === preparedCapture) {
         stopVoice(); conversationNotice.value = '浏览器未允许音频，请重新点击开始。'
       }
@@ -130,6 +148,7 @@ async function startTurn() {
     || !turnId.value || lastStartedTurn === turnId.value || voice.draftActive.value) return
   lastStartedTurn = turnId.value
   thinking.value = false
+  playback.prefetch({ sessionId: props.sessionId, turnId: turnId.value })
   await voice.start()
 }
 function finishAnswer() {
@@ -152,15 +171,16 @@ watch(voice.speaking, (value) => {
     conversationNotice.value = '正在听你回答。'
   }
 }, { flush: 'sync' })
-watch([voice.phase, voice.speaking, voice.liveText, thinking], () => {
+watch([voice.phase, voice.speaking, voice.liveText, thinking, silenceDelay, playback.active], () => {
   window.clearTimeout(silenceTimer)
   if (!continuous.value || voice.phase.value !== 'recording') return
   if (playedTurn !== turnId.value) {
     playedTurn = turnId.value
     if (!voice.heardSpeech.value) void playback.toggle()
   }
-  if (voice.heardSpeech.value && !voice.speaking.value && !thinking.value && !playback.active.value) {
-    silenceTimer = window.setTimeout(finishAnswer, 1500)
+  if (voice.heardSpeech.value && voice.liveText.value.trim() && !voice.speaking.value
+    && !thinking.value && silenceDelay.value > 0 && !playback.active.value) {
+    silenceTimer = window.setTimeout(finishAnswer, silenceDelay.value)
   }
 })
 watch(voice.phase, async (phase) => {
@@ -224,7 +244,7 @@ onBeforeUnmount(() => {
     <div class="voice-status-display" :class="{ moving: playback.active.value || (voice.phase.value === 'recording' && voice.speaking.value) }" role="status" aria-live="polite">
       <span class="voice-orb" aria-hidden="true"><AppIcon name="mic" /></span>
       <span class="voice-indicator" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
-      <h3>{{ voiceStatus }}</h3><p>{{ playback.active.value ? '麦克风同时开启，可以直接开口打断。' : thinking ? '自动答完已暂停，点击恢复或手动答完。' : conversationNotice || '停顿后自动收尾；需要更多时间时，选择继续思考。' }}</p>
+      <h3>{{ voiceStatus }}</h3><p>{{ playback.active.value ? '麦克风同时开启，可以直接开口打断。' : conversationNotice || answerHint }}</p>
     </div>
     <div class="voice-controls">
       <button v-if="voice.phase.value === 'idle'" class="button button-outline button-small"
@@ -238,6 +258,16 @@ onBeforeUnmount(() => {
       <span v-if="voice.active.value && voice.phase.value !== 'recording'" class="spinner" aria-hidden="true"></span>
       <button v-if="voice.draftActive.value" class="text-action" type="button" :disabled="voice.recoveryBusy.value" @click="discard">取消并丢弃</button>
     </div>
+    <label v-if="ttsConfigured" class="voice-answer-pace">
+      答完等待
+      <select v-model.number="silenceDelay" :disabled="awaitingNext || voice.phase.value === 'finishing'">
+        <option :value="1500">快速 · 停顿 1.5 秒</option>
+        <option :value="2500">自然 · 停顿 2.5 秒</option>
+        <option :value="4000">从容 · 停顿 4 秒</option>
+        <option :value="0">只手动答完</option>
+      </select>
+      <span>从识别服务报告停顿后计算；思考时可随时暂停自动答完。</span>
+    </label>
     <p v-if="conversationNotice || playback.active.value || playback.error.value" class="realtime-notice" role="status">{{ playback.error.value || (playback.active.value ? '面试官正在说话，麦克风同时开启；可直接说话打断。' : conversationNotice) }}</p>
     <p v-if="voice.notice.value || !voice.supported" class="realtime-notice" role="status">{{ voice.notice.value || (!voice.supported
       ? '实时字幕需要安全地址和支持 AudioWorklet 的浏览器，可继续用分段录音或打字。'
@@ -278,6 +308,9 @@ onBeforeUnmount(() => {
         :disabled="!canUse" @click="useDraft">{{ answer.trim() ? '追加到回答框' : '使用到回答框' }}</button>
         <span>使用后仍需提交；需要补录时，先使用这段文字，再开始下一段。</span></div>
       <div class="voice-controls">
+        <button v-if="ttsConfigured && submitAnswer" class="button button-primary button-small" type="button"
+          :disabled="disabled || voice.recoveryBusy.value || awaitingNext || (Boolean(voice.candidate.value.trim()) && !canUse)"
+          @click="resumeConversation">{{ voice.candidate.value.trim() ? '保留本段并继续语音面试' : '继续语音面试' }}</button>
         <button v-if="voice.phase.value === 'interrupted'" class="text-action" type="button"
           :disabled="voice.recoveryBusy.value" @click="voice.readCurrentDraft">重新读取本次定稿</button>
         <button class="text-action" type="button" :disabled="disabled || voice.recoveryBusy.value || (Boolean(voice.candidate.value.trim()) && !canUse)"

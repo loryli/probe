@@ -40,7 +40,7 @@ interface PlanSummary { id: string; status: string; resume_id: string | null; so
 
 const options = ref<PlanOptions | null>(null)
 const route = useRoute()
-const showHistory = ref(route.path === '/planner')
+const showHistory = ref(true)
 const experience = ref<'voice' | 'text'>(route.query.experience === 'text' ? 'text' : 'voice')
 const stepLabels = ['练习方式', '材料范围', '时间与追问']
 const plans = ref<PlanSummary[]>([])
@@ -131,7 +131,7 @@ async function loadOptions(resumeId?: string, version?: number) {
   if (!selectedResume.value) selectedResume.value = options.value.selected_resume_id ?? options.value.resumes[0]?.id ?? ''
   if (!selectedVersion.value || !resumeId) selectedVersion.value = options.value.selected_version ?? options.value.resumes.find((item) => item.id === selectedResume.value)?.content_version ?? 1
 }
-async function initialize() {
+async function initialize(openSavedPlan = false) {
   loading.value = true; error.value = ''; syncingOptions = true
   try {
     const requestedResume = typeof route.query.resume === 'string' ? route.query.resume : ''
@@ -144,6 +144,10 @@ async function initialize() {
     selectedMemoryIds.value = []
     dirty.value = false
     if (requestedResume) notice.value = `已载入所选简历 v${selectedVersion.value} 的已核对项目。`
+    if (openSavedPlan && !requestedResume) {
+      const saved = plans.value.find((item) => item.status === 'confirmed') ?? plans.value[0]
+      if (saved) plan.value = await apiRequest<Plan>(`/interview-plans/${saved.id}`)
+    }
   }
   catch (cause) { error.value = cause instanceof Error ? cause.message : '无法读取规划资料。' }
   finally { loading.value = false; syncingOptions = false }
@@ -325,7 +329,7 @@ async function generate() {
 async function readPlan(id: string) {
   if (generating.value || loading.value || deletingPlanId.value) return
   if (dirty.value && !window.confirm('当前配置尚未生成。离开会保留在本页，仍要读取旧计划吗？')) return
-  loading.value = true; error.value = ''; plan.value = null
+  loading.value = true; error.value = ''; notice.value = ''
   try { plan.value = await apiRequest<Plan>(`/interview-plans/${id}`); dirty.value = false }
   catch (cause) { error.value = cause instanceof Error ? cause.message : '读取计划失败。' }
   finally { loading.value = false }
@@ -428,16 +432,30 @@ async function generateRuleFallback() {
   } finally { loading.value = false }
   await generate()
 }
-onMounted(() => { void initialize() })
+onMounted(() => { void initialize(true) })
 </script>
 
 <template>
   <main class="work-page planner-page">
-    <div class="page-heading"><div><p class="eyebrow">PREPARE YOUR INTERVIEW</p><h1>{{ showHistory ? '计划与准备' : '准备一场面试' }}</h1><p class="heading-intro">选择资料与时间，检查目标，再进入专注面试。</p></div><div class="heading-actions"><button class="button button-outline" :aria-expanded="showHistory" @click="showHistory = !showHistory">{{ showHistory ? '收起已有计划' : `已有计划 · ${planTotal}` }}</button><button class="button button-primary" :disabled="loading || generating || !!deletingPlanId" @click="startNew()">＋ 新建计划</button></div></div>
+    <div class="page-heading"><div><p class="eyebrow">PREPARE YOUR INTERVIEW</p><h1>准备一场面试</h1><p class="heading-intro">展开已有计划查看内容，或新建计划选择本次训练范围。</p></div><div class="heading-actions"><button class="button button-outline" :aria-expanded="showHistory" aria-controls="saved-plans" @click="showHistory = !showHistory">{{ showHistory ? '收起已有计划' : `已有计划 · ${planTotal}` }}</button><button class="button button-primary" :disabled="loading || generating || !!deletingPlanId" @click="startNew()">＋ 新建计划</button></div></div>
     <div class="preparation-mode"><span>面试交互</span><button :class="{ active: experience === 'voice' }" :aria-pressed="experience === 'voice'" @click="experience = 'voice'">语音面试</button><button :class="{ active: experience === 'text' }" :aria-pressed="experience === 'text'" @click="experience = 'text'">文字面试</button><small>共享同一份计划与资料版本</small></div>
     <p v-if="deletingPlanId" class="inline-note" role="status">正在处理计划记录，请稍候…</p><div class="planner-layout" :class="{ 'history-collapsed': !showHistory }">
-      <aside v-if="showHistory" class="plan-history"><div class="history-title"><p class="eyebrow">SAVED PLANS</p><span>{{ planTotal }}</span></div><div v-for="item in plans" :key="item.id" class="plan-history-row"><button class="plan-history-item" :class="{ active: plan?.id === item.id }" :disabled="loading || generating || !!deletingPlanId" @click="readPlan(item.id)"><span class="plan-state-dot" :class="`state-${item.status}`"></span><span><strong>{{ item.direction || '未命名方向' }}</strong><small>{{ item.duration_minutes }} 分钟 · {{ new Date(item.created_at).toLocaleDateString('zh-CN') }}</small></span><i>{{ item.status === 'confirmed' ? '已确认' : item.status === 'ready' ? '待确认' : item.status === 'failed' ? '失败' : '生成中' }}</i></button><button class="plan-list-delete" :disabled="loading || generating || !!deletingPlanId || item.status === 'running'" :aria-label="`删除计划 ${item.direction || '未命名方向'}`" :title="item.status === 'running' ? '生成中暂不能删除，请先读取结果' : '移除计划，保留已有面试记录'" @click="deletePlan(item.id)">{{ deletingPlanId === item.id ? '删除中…' : '删除' }}</button></div><p v-if="!plans.length" class="quiet-copy">生成后的计划会保留在这里。</p><div class="plan-list-pagination"><button :disabled="loading || generating || !!deletingPlanId || planOffset === 0" @click="changeHistoryPage(Math.max(0, planOffset - 20))">上页</button><span>{{ Math.floor(planOffset / 20) + 1 }} / {{ Math.max(1, Math.ceil(planTotal / 20)) }}</span><button :disabled="loading || generating || !!deletingPlanId || planOffset + 20 >= planTotal" @click="changeHistoryPage(planOffset + 20)">下页</button></div></aside>
-      <section class="planner-main" :inert="deletingPlanId ? true : undefined">
+      <aside v-if="showHistory" id="saved-plans" class="plan-history" aria-label="已有计划">
+        <div class="history-title"><h2>已有计划</h2><span>{{ planTotal }} 份</span></div>
+        <p class="plan-history-hint">选择计划，在右侧展开完整内容。</p>
+        <div v-for="item in plans" :key="item.id" class="plan-history-row" :class="{ active: plan?.id === item.id }">
+          <button class="plan-history-item" :aria-current="plan?.id === item.id ? 'true' : undefined" aria-controls="plan-content" :disabled="loading || generating || !!deletingPlanId" @click="readPlan(item.id)">
+            <span class="plan-state-dot" :class="`state-${item.status}`"></span>
+            <span><strong>{{ item.direction || (item.resume_id ? '简历面试计划' : '题库练习计划') }}</strong><small>{{ item.resume_id ? '简历面试' : '纯题库练习' }} · {{ item.duration_minutes }} 分钟 · {{ item.objective_count }} 项目标</small><small>{{ new Date(item.created_at).toLocaleDateString('zh-CN') }}</small></span>
+          </button>
+          <div class="plan-history-row-footer"><span class="plan-history-status">{{ item.status === 'confirmed' ? '已确认 · 可开始' : item.status === 'ready' ? '待确认' : item.status === 'failed' ? '生成失败' : '生成中' }}</span><button class="plan-list-delete" :disabled="loading || generating || !!deletingPlanId || item.status === 'running'" :aria-label="`删除计划 ${item.direction || '未命名方向'}`" :title="item.status === 'running' ? '生成中暂不能删除，请先读取结果' : '移除计划，保留已有面试记录'" @click="deletePlan(item.id)">{{ deletingPlanId === item.id ? '删除中…' : '删除' }}</button></div>
+        </div>
+        <p v-if="loading && !plans.length" class="quiet-copy" role="status">正在读取已有计划…</p>
+        <div v-else-if="!plans.length" class="plan-history-empty"><strong>还没有计划</strong><p>在右侧完成配置，生成后会保留在这里。</p></div>
+        <div v-if="planTotal > 20" class="plan-list-pagination"><button :disabled="loading || generating || !!deletingPlanId || planOffset === 0" @click="changeHistoryPage(Math.max(0, planOffset - 20))">上页</button><span>{{ Math.floor(planOffset / 20) + 1 }} / {{ Math.max(1, Math.ceil(planTotal / 20)) }}</span><button :disabled="loading || generating || !!deletingPlanId || planOffset + 20 >= planTotal" @click="changeHistoryPage(planOffset + 20)">下页</button></div>
+      </aside>
+      <section id="plan-content" class="planner-main" :aria-busy="loading" :inert="loading || deletingPlanId ? true : undefined">
+        <p v-if="loading" class="inline-note" role="status">正在读取计划与资料…</p>
         <div v-if="plan" class="plan-record-actions"><span>计划记录 · {{ plan.status === 'running' ? '生成中暂不可删除' : '移除后保留已有面试记录' }}</span><button class="text-action danger-action" :disabled="loading || generating || !!deletingPlanId || plan.status === 'running'" @click="deletePlan()">删除此计划</button></div>
         <template v-if="plan?.result">
           <div class="plan-result-head"><div><span class="plan-status-badge" :class="`state-${plan.status}`">{{ plan.status === 'confirmed' ? '已确认' : plan.status === 'ready' ? '待确认' : plan.status }}</span><p class="eyebrow">{{ plan.result.schema_version }} · {{ plan.provider }}</p><h2>{{ plan.inputs.direction || '模拟面试计划' }}</h2><p>{{ plan.resume_id ? `${plan.snapshot?.resume_name} · 简历 v${plan.source_version}` : '纯题库练习 · 无需简历和项目' }} · {{ plan.inputs.duration_minutes }} 分钟</p></div><div class="plan-detail-actions"><button class="text-action" @click="adjustPlan()">调整配置并生成新计划 →</button></div></div>

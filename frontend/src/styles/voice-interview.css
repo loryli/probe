@@ -53,6 +53,8 @@
 .voice-indicator i:nth-child(3n) { animation-delay: .4s; height: 13px; }
 @keyframes voice-pulse { to { transform: scaleY(.35); } }
 .voice-stage .realtime-voice > .voice-controls { justify-content: center; margin-block: 14px; }
+.voice-answer-pace { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; margin: 16px 0; color: var(--muted); font-size: 12px; }
+.voice-answer-pace select { width: auto; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: white; color: var(--ink); font: inherit; }
 .voice-stage .realtime-transcript { padding: 18px 22px; background: #f0f4ea; border-radius: 9px; font-size: 14px; line-height: 1.9; }
 .voice-configuration-note { padding: 12px 14px; color: var(--danger); background: var(--danger-soft); font-size: 12px; line-height: 1.8; }
 .voice-backup { padding: 16px; border: 1px solid var(--line); border-radius: 8px; }

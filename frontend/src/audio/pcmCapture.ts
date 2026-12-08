@@ -1,5 +1,19 @@
 import captureUrl from './pcm-capture.worklet.js?url'
 
+const modules = new WeakMap<AudioContext, Promise<void>>()
+
+export function preparePcmCapture(context: AudioContext): Promise<void> {
+  let loading = modules.get(context)
+  if (!loading) {
+    loading = context.audioWorklet.addModule(captureUrl).catch((error: unknown) => {
+      modules.delete(context)
+      throw error
+    })
+    modules.set(context, loading)
+  }
+  return loading
+}
+
 export interface PcmCapture {
   stop: () => Promise<void>
 }
@@ -13,7 +27,7 @@ export async function createPcmCapture(
   signal?: AbortSignal,
 ): Promise<PcmCapture> {
   if (signal?.aborted) throw new Error('本次录音已取消。')
-  await context.audioWorklet.addModule(captureUrl)
+  await preparePcmCapture(context)
   if (signal?.aborted) throw new Error('本次录音已取消。')
   const source = context.createMediaStreamSource(stream)
   const node = new AudioWorkletNode(context, 'probe-pcm-capture', {
